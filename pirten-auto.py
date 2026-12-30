@@ -51,57 +51,232 @@ def same_project(cwd, project):
     return cwd == str(project)
 
 
+# The watcher reads new records only. Keep counters separate from gateway estimates.
+LIMIT = re.compile(r"(?:本|当前)?会话累计调用(?:次数)?已(?:达到?|超过)\s*100\s*次(?:上限|限制)|(?:本|当前)会话已达\s*100\s*轮(?:上限|限制)")
+PRIVATE = re.compile(r"[\x00-\x08\x0e-\x1f]|\x60\x60\x60|://|@|[/\\](?:Users|home|var|private|tmp)[/\\]|"
+                     r"[a-z0-9_=-]{24,}|\d{7,}|密码|口令|密钥|凭据|私钥|保密|身份[证證]|手机号|"
+                     r"authorization|bearer|cookie|token|passw|secret|api[ _-]?key|pirten_ref|-----BEGIN", re.I)
+STOP_REQUEST = re.compile(r"暂停|停止|取消|先别|等我|不要继续|别继续|仅解释|只解释|先确认|\b(?:stop|cancel|pause|wait)\b", re.I)
+TOOL_PAIRS = {name + "_call": name + "_call_output" for name in
+              ("function", "custom_tool", "local_shell", "computer", "shell", "apply_patch")}
+TOOL_PAIRS["tool_search_call"] = "tool_search_output"
+
+
+def limit_error(error):
+    if not isinstance(error, dict):
+        return False
+    message = error.get("message")
+    return isinstance(message, str) and bool(LIMIT.search(message)) and (
+        "Pirten" in message or "invalid_request_error" in message or error.get("code") == "invalid_request_error")
+
+
+class Session:
+    def __init__(self, path, project):
+        self.path = path
+        self.project = project
+        self.offset = 0
+        self.identity = None
+        self.provider = None
+        self.turn = self.model = self.effort = None
+        self.started = self.finished = self.observed = 0
+        self.calls = self.tokens = self.level = 0
+        self.pending = {}
+        self.requests = []
+        self.unsafe = self.mixed = self.limited = self.confirmed = False
+        self.active = False
+        self.complete = False
+        self.session_id = ''
+
+    def read(self):
+        self.complete = False
+        with self.path.open('rb') as stream:
+            stat = os.fstat(stream.fileno())
+            if self.identity != stat.st_ino or stat.st_size < self.offset:
+                self.__init__(self.path, self.project)
+                self.identity = stat.st_ino
+            stream.seek(self.offset)
+            if not self.offset:
+                first = stream.readline()
+                if not first.endswith(b'\n'):
+                    return
+                record = json.loads(first)
+                meta = record.get('payload') or {}
+                if record.get('type') != 'session_meta' or not same_project(meta.get('cwd'), self.project):
+                    return
+                self.session_id = meta.get('id') or self.path.name
+                if meta.get('source') in ('cli', 'vscode', 'exec', 'appServer') and not meta.get('forked_from_id'):
+                    self.provider = meta.get('model_provider')
+                self.offset = stream.tell()
+            for line in stream:
+                if not line.endswith(b'\n'):
+                    return
+                self.consume(json.loads(line))
+                self.offset += len(line)
+            self.mtime = stat.st_mtime_ns
+            self.complete = True
+
+    def consume(self, record):
+        data = record.get('payload') or {}
+        kind = data.get('type')
+        category = record.get('type')
+        if category == 'event_msg' and kind == 'task_started':
+            self.turn = data.get('turn_id')
+            self.started = timestamp(record)
+            self.active = bool(self.turn)
+            self.finished = 0
+            self.model = self.effort = None
+            self.limited = self.confirmed = False
+            self.failed = self.stopped = False
+            self.unsafe = self.unsafe or bool(self.pending)
+            self.request_count = len(self.requests)
+            return
+        if not self.active:
+            if category == 'event_msg' and kind == 'turn_aborted':
+                self.limited = self.confirmed = False
+            return
+        if category == 'turn_context':
+            if self.turn != data.get('turn_id'):
+                return
+            if (not same_project(data.get('cwd'), self.project) or not route(self.provider, data.get('model'))
+                    or (self.model and self.model != data['model'])):
+                self.mixed = True
+                self.model = None
+                return
+            self.model = data['model']
+            if data.get('effort') in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'):
+                self.effort = data['effort']
+        elif category == 'response_item':
+            if kind == 'message' and data.get('role') == 'user' and self.provider in ('pirten', 'magpie'):
+                self.user_message(data.get('content'))
+            elif data.get('execution') != 'server':
+                key = data.get('call_id')
+                if kind in TOOL_PAIRS:
+                    if not key or key in self.pending:
+                        self.unsafe = True
+                    self.pending[key] = TOOL_PAIRS[kind]
+                elif kind in TOOL_PAIRS.values():
+                    if not key or self.pending.pop(key, None) != kind:
+                        self.unsafe = True
+        elif category == 'event_msg':
+            if kind == 'token_count' and self.model:
+                usage = (data.get('info') or {}).get('last_token_usage') or {}
+                self.calls += 1
+                self.tokens = int(usage.get('input_tokens') or 0)
+                self.observed = timestamp(record)
+            elif kind == 'turn_aborted':
+                self.active = False
+                self.limited = False
+            elif kind == 'error':
+                self.failed = self.failed or not limit_error(data.get('error'))
+            elif kind == 'task_complete' and self.turn == data.get('turn_id'):
+                self.active = False
+                self.finished = timestamp(record)
+                message = data.get('last_agent_message') or ''
+                self.limited = bool(self.model and limit_error(data.get('error')))
+                self.confirmed = bool(self.model and not data.get('error') and not self.failed and
+                                      all(word in message for word in ('HANDOFF.md', '新开', '交接点', '继续执行')))
+
+    def user_message(self, content):
+        if isinstance(content, str):
+            content = [{'type': 'input_text', 'text': content}]
+        if not isinstance(content, list) or not content:
+            self.unsafe = True
+            return
+        parts = [p.get('text', '').strip() for p in content if p.get('type') == 'input_text']
+        if parts and all(p.startswith(('# AGENTS.md instructions', '<environment_context>', '<current_time_reminder>')) for p in parts):
+            return
+        text = ' '.join(parts).strip()
+        # Never trim away a qualification, include tool text or relay a mixed-media request.
+        if (not text or len(parts) != len(content) or len(text) > 400 or PRIVATE.search(text)
+                or text.startswith(('<', '#', '原会话因 Pirten', '请先阅读项目根目录的 HANDOFF.md'))):
+            self.unsafe = True
+            return
+        if STOP_REQUEST.search(text):
+            self.stopped = True
+        if len(self.requests) >= 32:
+            self.unsafe = True
+            return
+        self.requests.append(text)
+
+    def candidate(self, modified):
+        if self.complete and self.confirmed and not self.pending and self.started <= modified <= self.finished:
+            return self.provider, self.model, self.effort
+
+    def recovery(self):
+        if self.pending:
+            return 10, None
+        if (not self.limited or self.failed or self.stopped or self.unsafe or self.mixed or not self.complete or not self.model or not self.requests
+                or len(self.requests) == self.request_count or sum(map(len, self.requests)) > 900):
+            return 11, None
+        return 9, (f'原会话因 Pirten 累计调用到限而中断。本地记录 {self.calls} 次用量事件，未发现待返回工具。以下是同项目用户任务记录，按顺序核对目标与授权，'
+                   '以最后的纠偏为准。旧 HANDOFF.md 可能过期。先检查当前 Git 状态、已有结果和正在运行的操作。'
+                   '仅继续可核实、已授权且未完成的步骤，禁止重放已执行的工具、提交、发布或付款；'
+                   '目标、进度或授权不清楚时先请用户确认。\n' + json.dumps(self.requests, ensure_ascii=False))
+
+
 def completed_session(path, project, modified):
-    with path.open("rb") as stream:
-        first = json.loads(stream.readline())
-        if first.get("type") != "session_meta":
-            return None
-        meta = first["payload"]
-        if not same_project(meta.get("cwd"), project) or meta.get("source") not in ("cli", "vscode", "exec", "appServer"):
-            return None
-        provider = meta.get("model_provider")
-        if provider not in ("pirten", "magpie"):
-            return None
-        active = model = effort = result = None
-        context_ready = False
-        for line in stream:
-            if not line.endswith(b"\n"):
-                return None
-            record = json.loads(line)
-            data = record.get("payload") or {}
-            if record.get("type") == "turn_context":
-                if not active or data.get("turn_id") != active:
-                    continue
-                if (not same_project(data.get("cwd"), project) or not route(provider, data.get("model"))
-                        or (model and model != data["model"])):
-                    active = None
-                    continue
-                model = data["model"]
-                level = data.get("effort")
-                if level in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
-                    effort = level
-                context_ready = True
+    session = Session(path, project)
+    session.read()
+    return session.candidate(modified)
+
+
+def changed_sessions(root, project, cache, since):
+    found = []
+    for cached in list(cache):
+        if cache[cached][0][2] < since * 1e9:
+            del cache[cached]
+    for path in root.glob('*/*/*/rollout-*.jsonl'):
+        try:
+            stat = path.stat()
+            if stat.st_mtime < since or path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
                 continue
-            if record.get("type") != "event_msg":
-                continue
-            kind = data.get("type")
-            if kind == "task_started":
-                result = None
-                model = None
-                effort = None
-                active = data.get("turn_id")
-                started = timestamp(record)
-                context_ready = False
-            elif kind in ("turn_aborted", "error"):
-                active = result = None
-            elif kind == "task_complete" and active and data.get("turn_id") == active:
-                active = None
-                message = data.get("last_agent_message") or ""
-                if (context_ready and model and started <= modified <= timestamp(record)
-                        and "HANDOFF.md" in message and "新开" in message
-                        and "交接点" in message and "继续执行" in message):
-                    result = (provider, model, effort)
-        return result
+            key = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            old, session = cache.get(path, (None, None))
+            if old != key:
+                if not session or old[1] >= stat.st_size:
+                    session = Session(path, project)
+                session.read()
+                cache[path] = (key, session)
+            if session.session_id:
+                found.append(session)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            cache.pop(path, None)
+    return found
+
+
+def notify(level):
+    text = {1: '请整理任务进度，准备交接。', 2: '已到交接点，请现在保存 HANDOFF.md。',
+            3: '接近调用上限，请立即保存进度并交接。'}[level]
+    print('Pirten 提醒：' + text, flush=True)
+    if sys.platform == 'darwin':
+        try:
+            subprocess.run(['/usr/bin/osascript', '-e', 'display notification "' + text + '" with title "百轮守护"'],
+                           timeout=3, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def progress(session):
+    level = sum(session.calls >= calls or session.tokens >= tokens for calls, tokens in
+                ((70, 160000), (78, 180000), (90, 220000)))
+    if session.active and level > session.level:
+        notify(level)
+    session.level = max(level, session.level)
+    print('PIRTEN_COUNT', int(session.observed * 1000), session.calls, session.tokens, len(session.pending), flush=True)
+
+
+def recovery_id(session):
+    identity = json.dumps(['limit', session.session_id, session.turn])
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def unchanged(session):
+    try:
+        stat = session.path.stat()
+        return (not session.path.is_symlink() and stat.st_ino == session.identity
+                and stat.st_size == session.offset and stat.st_mtime_ns == session.mtime)
+    except OSError:
+        return False
 
 
 def handoff(path):
@@ -139,21 +314,25 @@ class LaunchFailed(OSError):
     """Popen failed before the CLI could accept a task."""
 
 
-def launch(binary, project, provider, model, effort=None, managed=False, show=False):
+def launch(binary, project, provider, model, effort=None, managed=False, show=False, recovery=None):
     command = [binary, "exec", "--cd", str(project), "--sandbox", "workspace-write",
                "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
                "--model", model, "--json"]
     if effort:
         command.extend(["--effort", effort])
-    command.append(PROMPT)
+    command.append('-' if recovery else PROMPT)
     print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
     try:
-        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+        child = subprocess.Popen(command, stdin=subprocess.PIPE if recovery else subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, text=True,
                                  encoding="utf-8", errors="replace",
                                  stderr=subprocess.DEVNULL if managed else None)
     except OSError as exc:
         raise LaunchFailed("Codex 进程未能启动。") from exc
     with child as process:
+        if recovery:
+            with process.stdin:
+                process.stdin.write(recovery + "\n")
         completed = False
         thread_id = None
         for line in process.stdout:
@@ -253,7 +432,8 @@ def record_status(path, history, digest, status):
     history.update(updated)
 
 
-def resume_once(path, history, current, project, binary, candidate, managed, desktop, show, disconnected):
+def resume_once(path, history, current, project, binary, candidate, managed, desktop, show, disconnected,
+                recovery=None, session=None):
     digest = current[1]
     if history.get(digest) not in (None, "failed"):
         return
@@ -263,7 +443,7 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
             if desktop:
                 open_desktop(project, candidate[1])
             else:
-                launch(binary, project, *candidate, managed=managed, show=show)
+                launch(binary, project, *candidate, managed=managed, show=show, recovery=recovery)
         except LaunchFailed:
             record_status(path, history, digest, "failed")
             if attempt:
@@ -272,7 +452,12 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
                     raise SystemExit(1)
                 return
             print("Codex 进程未启动，2 秒后重试一次。", flush=True)
-            if disconnected(2) or handoff(project / "HANDOFF.md") != current:
+            if disconnected(2):
+                return
+            if session is not None:
+                if not unchanged(session):
+                    return
+            elif handoff(project / "HANDOFF.md") != current:
                 return
             continue
         except (SystemExit, OSError, subprocess.SubprocessError):
@@ -332,45 +517,77 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                     sys.exit(1)
             else:
                 print('未找到 bash，跳过写入项目交接规则；请手动为项目配置 Pirten 交接规则。', flush=True)
-        target = project / "HANDOFF.md"
+        target = project / 'HANDOFF.md'
         since = time.time()
-        previous = handoff(target)
-        print("已开始监听 Pirten 交接。" if managed else "等待本项目下一次 Pirten 交接，Ctrl+C 取消。", flush=True)
-        while True:
-            if managed:
-                if disconnected(2):
-                    return
-            else:
-                time.sleep(2)
+        try:
+            previous = handoff(target)
+        except (OSError, UnicodeError):
+            previous = None
+        cache = {}
+        reported = None
+        print('已开始监听 Pirten 交接。' if managed else '等待本项目下一次 Pirten 交接，Ctrl+C 取消。', flush=True)
+        while not disconnected(2):
+            # Reconstruct recent sessions on reload, but never start work from old errors.
+            recent = changed_sessions(sessions, project, cache, max(since - 3600, time.time() - 3600))
+            relevant = [s for s in recent if s.complete and s.model and s.observed]
+            if relevant:
+                latest = max(relevant, key=lambda s: s.observed)
+                snapshot = (latest.observed, latest.calls, len(latest.pending))
+                if snapshot != reported:
+                    progress(latest)
+                    reported = snapshot
             try:
                 current = handoff(target)
-            except (FileNotFoundError, UnicodeError):
-                continue
-            if not current or current[0] < since or (previous and previous[1] == current[1]):
-                continue
-            modified, digest = current
-            candidates = []
-            for path in sessions.glob("*/*/*/rollout-*.jsonl"):
-                try:
-                    if path.is_symlink() or path.stat().st_mtime < modified:
-                        continue
-                    candidate = completed_session(path, project, modified)
-                    if candidate:
-                        candidates.append(candidate)
-                except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                    continue
-            if len(candidates) > 1:
-                raise SystemExit("多个会话同时交接，请核对 HANDOFF.md 后手动续接。")
-            if not candidates:
-                if time.time() - modified > 300:
+            except (OSError, UnicodeError):
+                current = None
+            fresh = current and current[0] >= since and (not previous or previous[1] != current[1])
+            candidates = [s for s in recent if fresh and s.candidate(current[0])]
+            limits = [s for s in recent if s.complete and s.limited and s.finished >= since
+                      and recovery_id(s) not in history]
+            if not candidates and not limits:
+                if fresh and time.time() - current[0] > 300:
                     previous = current
-                    print("未匹配到有效的 Pirten 完成事件，继续等待下一份交接。", flush=True)
+                    print('未匹配到有效的 Pirten 完成事件，继续等待下一份交接。', flush=True)
                 continue
-            if handoff(target) != current or (managed and disconnected(0)):
+            if len(candidates) + len(limits) > 1:
+                print('PIRTEN_RESULT 12', flush=True)
+                for session in limits:
+                    record_status(state_path, history, recovery_id(session), 'uncertain')
+                if fresh:
+                    previous = current
                 continue
-            previous = current
-            resume_once(state_path, history, current, project, binary, candidates[0],
-                        managed, desktop, show, disconnected)
+            if candidates:
+                if not unchanged(candidates[0]) or handoff(target) != current or disconnected(0):
+                    continue
+                previous = current
+                resume_once(state_path, history, current, project, binary, candidates[0].candidate(current[0]),
+                            managed, desktop, show, disconnected)
+            else:
+                session = limits[0]
+                # Wait for late tool results, an abort, or a manual follow-up before claiming the turn.
+                if time.time() - session.finished < 5:
+                    continue
+                digest = recovery_id(session)
+                status, prompt = session.recovery()
+                if any(s is not session and (s.started >= session.started or s.finished >= session.started
+                       or (s.active and s.observed >= session.started)) for s in recent):
+                    status, prompt = 12, None
+                if desktop:
+                    status, prompt = 13, None
+                if not (project / '.git').exists() or project.resolve() != project:
+                    status, prompt = 11, None
+                if not prompt:
+                    record_status(state_path, history, digest, 'uncertain')
+                    print('PIRTEN_RESULT', status, flush=True)
+                    if not managed:
+                        raise SystemExit('达到调用上限，请核对原任务与项目后手动续接。')
+                    continue
+                if disconnected(0) or not unchanged(session):
+                    continue
+                print('PIRTEN_RESULT 9', flush=True)
+                candidate = (session.provider, session.model, session.effort)
+                resume_once(state_path, history, (session.finished, digest), project, binary, candidate,
+                            managed, desktop, show, disconnected, prompt, session)
             if not managed:
                 return
 

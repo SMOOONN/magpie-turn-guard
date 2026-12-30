@@ -195,3 +195,98 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.resume()
             self.assertEqual(self.path.read_text(), data)
+class LimitRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        import time
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.project = self.root / 'project'
+        self.project.mkdir()
+        (self.project / ".git").mkdir()
+        self.sessions = self.root / 'sessions/2026/12/30'
+        self.sessions.mkdir(parents=True)
+        self.file = self.sessions / 'rollout-current.jsonl'
+        self.now = time.time()
+        self.records = []
+        self.add('session_meta', cwd=str(self.project), source='vscode', model_provider='magpie', id='primary')
+        self.add('event_msg', type='task_started', turn_id='a')
+        self.add('turn_context', model='pirten/demo', cwd=str(self.project), turn_id='a', effort='high')
+        self.add('response_item', type='message', role='user', content='继续验证手机页面')
+        self.add('response_item', type='custom_tool_call', call_id='tool')
+        self.add('response_item', type='custom_tool_call_output', call_id='tool', output='ignored output')
+        for _ in range(100):
+            self.add('event_msg', type='token_count')
+        self.add('event_msg', type='task_complete', turn_id='a', error={
+            'message': 'Pirten 开发者计划: 本会话累计调用已达 100 次上限，HTTP 400, invalid_request_error'})
+
+    def add(self, category, **payload):
+        from datetime import datetime, timezone
+        stamp = datetime.fromtimestamp(self.now - 10, timezone.utc).isoformat()
+        self.records.append({'type': category, 'timestamp': stamp, 'payload': payload})
+
+    def save(self, path=None):
+        (path or self.file).write_text(''.join(json.dumps(r) + '\n' for r in self.records), encoding='utf-8')
+
+    def read(self):
+        self.save()
+        session = runner['Session'](self.file, self.project)
+        session.read()
+        return session
+
+    def test_usage_rebuild_partial_write_and_preemptive_notification(self):
+        end = self.records.pop()
+        session = self.read()
+        with patch.dict(runner['progress'].__globals__, notify=Mock()) as scope:
+            runner['progress'](session)
+            runner['progress'](session)
+            scope['notify'].assert_called_once_with(3)
+        with self.file.open('ab') as stream:
+            stream.write(json.dumps(end).encode())
+        session.read()
+        self.assertFalse(session.complete)
+        with self.file.open('ab') as stream:
+            stream.write(b'\n')
+        session.read()
+        self.assertEqual(session.calls, 100)
+        self.assertTrue(session.limited)
+        self.records.append(end)
+        self.assertEqual(self.read().calls, 100)
+
+    def test_stop_sensitive_missing_output_and_unrelated_errors(self):
+        for text in ('停止当前操作', '密码需要确认', 'https://example.org'):
+            self.records[3]['payload']['content'] = text
+            self.assertIsNone(self.read().recovery()[1])
+        self.records[3]['payload']['content'] = '验证页面'
+        self.records.pop(5)
+        self.assertEqual(self.read().recovery(), (10, None))
+        self.records[-1]['payload']['error']['message'] = '429 retry later'
+        self.assertFalse(self.read().limited)
+
+    def test_stale_file_never_overwritten_and_launch_once(self):
+        stale = self.project / 'HANDOFF.md'
+        stale.write_text('目标 已完成 验证 下一步 约束', encoding='utf-8')
+        self.save()
+        sleeps = Mock(side_effect=[False, False, False, True])
+        launch = Mock()
+        with patch.dict(runner['watch'].__globals__, launch=launch), patch('time.sleep', sleeps), patch('time.time', side_effect=[self.now - 20] + [self.now] * 20):
+            runner['watch'](self.project, self.root, 'mock')
+        launch.assert_called_once()
+        prompt = launch.call_args.kwargs['recovery']
+        self.assertIn('继续验证手机页面', prompt)
+        self.assertNotIn('ignored output', prompt)
+        self.assertEqual(stale.read_text(encoding='utf-8'), '目标 已完成 验证 下一步 约束')
+        with patch.dict(runner['watch'].__globals__, launch=launch), patch('time.sleep', side_effect=[False, True]):
+            runner['watch'](self.project, self.root, 'mock')
+        launch.assert_called_once()
+
+    def test_newer_session_blocks_auto_start(self):
+        self.save()
+        self.records = self.records[:4]
+        self.records[0]['payload']['id'] = 'other'
+        self.save(self.sessions / 'rollout-other.jsonl')
+        with patch.dict(runner['watch'].__globals__, launch=Mock()) as scope, patch('time.sleep', side_effect=[False, True]), \
+                patch('time.time', side_effect=[self.now - 20] + [self.now] * 20):
+            with self.assertRaises(SystemExit):
+                runner['watch'](self.project, self.root, 'mock')
+            scope['launch'].assert_not_called()

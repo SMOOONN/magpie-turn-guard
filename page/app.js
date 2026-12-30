@@ -617,9 +617,17 @@ function renderHealth() {
   const turns = read("turns")
   const tokens = read("tokens")
   const calls = read("calls")
-  const level = healthLevel(turns, tokens, calls)
+  const fresh = Date.now() - read("heartbeat") < 75000
+  const local = fresh && listenerEnabled() && read("recorded") > 0 && read("counted") >= 0
+  const localLevel = local ? healthLevel(0, read("inputTokens"), read("counted")) : 0
+  const level = Math.max(healthLevel(turns, tokens, calls), localLevel)
+  field("local").hidden = !local
+  if (local) {
+    field("local").textContent = "项目第 " + read("projectLine") + " 行 · Codex 累计 " + read("counted") +
+      " 次用量事件 · 待返回工具 " + read("outstanding") + " 个 · " + new Date(read("recorded")).toLocaleTimeString()
+  }
   const available = observed > 0 && turns >= 0 && tokens >= 0
-  field("heading").closest("section").dataset.level = available ? level : 0
+  field("heading").closest("section").dataset.level = level
   field("time").textContent = available ? "最近请求 · " + new Date(observed).toLocaleString() : "等待本机请求"
   field("turns").textContent = available ? turns + " / 100" : "—"
   field("tokens").textContent = available ? (tokens / 1000).toFixed(1) + "K / 250K" : "—"
@@ -627,15 +635,17 @@ function renderHealth() {
   field("pending").textContent = available && read("pending") >= 0 ? read("pending") : "—"
   document.getElementById("turn-meter").value = Math.max(turns, 0)
   document.getElementById("token-meter").value = Math.max(tokens, 0)
-  const advice = ["正常 · 本机请求按会话统计，宿主重载后重新计数。", "提前提醒 · 请整理目标、进度和验证结果。",
+  const advice = ["正常 · 网关计数从宿主启动时开始，Codex 计数来自本地会话记录。", "提前提醒 · 请整理目标、进度和验证结果。",
     "建议交接 · 请写好 HANDOFF.md，核对待返回工具后再续接。", "接近上限 · 请尽快保存进度，核对已有会话后交接。"]
-  field("advice").textContent = available ? advice[level] : "显示最近一次显式 Pirten Responses 请求。暂无数据时可查看 Magpie 日志。"
-  const fresh = Date.now() - read("heartbeat") < 75000
+  field("advice").textContent = available || local ? advice[level] : "显示最近一次显式 Pirten Responses 请求。暂无数据时可查看 Magpie 日志。"
   field("listener").textContent = !listenerEnabled() ? "监听未启用" : !fresh ? "等待监听心跳" :
     "监听就绪 " + read("ready") + " / " + read("total")
   const results = ["暂无交接记录", "续跑完成", "已打开草稿，请核对", "启动失败，检查 CLI 权限", "结果待核对，请检查已有会话",
-    "记录损坏或无法读取", "正在启动或续跑", "未匹配完成事件", "监听退出，请检查项目和运行环境"]
-  field("result").textContent = (results[read("result")] || results[0]) +
+    "记录损坏或无法读取", "正在启动或续跑", "未匹配完成事件", "监听退出，请检查项目和运行环境",
+    "已到限，正在应急续接", "已到限，工具尚未返回，请核对执行结果", "已到限，任务范围需人工确认",
+    "存在多个会话或已有新任务，请核对进度", "已到限，草稿模式请手动核对任务"]
+  field("resume").dataset.review = String([4, 5, 7, 8, 9, 10, 11, 12, 13].includes(read("result")))
+  field("result").textContent = (read("lastLine") > 0 ? "项目第 " + read("lastLine") + " 行 · " : "") + (results[read("result")] || results[0]) +
     (read("resultTime") > 0 ? " · " + new Date(read("resultTime")).toLocaleTimeString() : "")
 }
 
@@ -696,7 +706,9 @@ async function init() {
   setInterval(refreshHealth, 5000)
   document.addEventListener("visibilitychange", refreshHealth)
   document.getElementById("health-resume").addEventListener("click", () => {
-    copyTextWithFeedback(PIRTEN_RESUME_PROMPT, "已复制，请先确认没有正在续跑的会话", "health-copy")
+    const review = document.getElementById("health-resume").dataset.review === "true"
+    const prompt = review ? "请先向我确认刚才中断的任务目标和授权范围，再核对当前项目、Git 状态、已有会话与工具执行结果。旧 HANDOFF.md 可能已过期，请避免重复执行。" : PIRTEN_RESUME_PROMPT
+    copyTextWithFeedback(prompt, "已复制，请先确认没有正在续跑的会话", "health-copy")
   })
   document.getElementById("enabled-toggle").addEventListener("change", () => {
     syncModeUI()

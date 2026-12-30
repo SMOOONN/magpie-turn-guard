@@ -10,26 +10,44 @@ const watchers = new Map()
 let lastResult = 0
 let resultTime = 0
 let heartbeat
+let lastLine = 0
 
-function listenerStatus(result) {
+function listenerStatus(result, entry) {
+  if (entry) lastLine = entry.index
   if (result) {
     lastResult = result
     resultTime = Date.now()
   }
   const ready = Array.from(watchers.values()).filter(entry => entry.ready).length
-  publish('listener', { ready, total: watchers.size, result: lastResult, resultTime, heartbeat: Date.now() })
+  let latest
+  for (const watcher of watchers.values()) {
+    if (watcher.metrics && (!latest || watcher.metrics.recorded > latest.recorded)) latest = watcher.metrics
+  }
+  publish('listener', { ...latest, ready, total: watchers.size, result: lastResult, resultTime, lastLine, heartbeat: Date.now() })
 }
 
 function watcherMessage(entry, line) {
+  if (/^PIRTEN_COUNT \d+ \d+ \d+ \d+$/.test(line)) {
+    const [, recorded, counted, inputTokens, outstanding] = line.split(' ').map(Number)
+    entry.metrics = { recorded, counted, inputTokens, outstanding, projectLine: entry.index }
+    listenerStatus()
+    return
+  }
+  if (/^PIRTEN_RESULT (9|1[0-3])$/.test(line)) {
+    const code = Number(line.split(' ')[1])
+    console.log(entry.label, 'Pirten 已达调用上限', code === 9 ? '正在应急续接' : '请在会话健康面板核对原因')
+    listenerStatus(code, entry)
+    return
+  }
   console.log(entry.label, line)
   if (line.includes('已开始监听')) entry.ready = true
-  if (line.includes('续跑结束')) listenerStatus(1)
-  else if (line.includes('已请求打开 Codex')) listenerStatus(2)
-  else if (line.includes('启动失败')) listenerStatus(3)
-  else if (line.includes('待核对')) listenerStatus(4)
-  else if (line.includes('交接记录损坏')) listenerStatus(5)
-  else if (line.includes('正在创建新的')) listenerStatus(6)
-  else if (line.includes('未匹配到有效')) listenerStatus(7)
+  if (line.includes('续跑结束')) listenerStatus(1, entry)
+  else if (line.includes('已请求打开 Codex')) listenerStatus(2, entry)
+  else if (line.includes('启动失败')) listenerStatus(3, entry)
+  else if (line.includes('待核对')) listenerStatus(4, entry)
+  else if (line.includes('交接记录损坏')) listenerStatus(5, entry)
+  else if (line.includes('正在创建新的')) listenerStatus(6, entry)
+  else if (line.includes('未匹配到有效')) listenerStatus(7, entry)
   else if (line.includes('已开始监听')) listenerStatus()
 }
 
@@ -65,7 +83,7 @@ function startWatcher(project, label, desktop) {
     cwd: homedir(), env: { ...process.env, PATH: [process.env.PATH, ...extra].filter(Boolean).join(delimiter) },
     stdio: ['pipe', 'pipe', 'ignore'],
   })
-  const entry = { child, label, desktop, ready: false }
+  const entry = { child, label, desktop, ready: false, index: Number(label.split(" ").pop()) }
   watchers.set(project, entry)
   child.stdout.setEncoding('utf8')
   createInterface({ input: child.stdout }).on('line', line => {
@@ -75,7 +93,7 @@ function startWatcher(project, label, desktop) {
   child.once('close', code => {
     if (watchers.get(project) === entry) {
       watchers.delete(project)
-      listenerStatus(lastResult === 5 ? 5 : 8)
+      listenerStatus(lastResult === 5 && lastLine === entry.index ? 5 : 8, entry)
     }
     if (code) console.error(entry.label, '自动续跑监听退出，请检查项目、交接规则和本机环境')
   })
@@ -87,6 +105,7 @@ export default async function turnGuard(input, options = {}) {
   for (const [project, entry] of watchers) {
     if (selected.has(project) && entry.desktop === desktop) {
       entry.label = selected.get(project)
+      entry.index = Number(entry.label.split(" ").pop())
     } else {
       watchers.delete(project)
       entry.child.stdin.end()
