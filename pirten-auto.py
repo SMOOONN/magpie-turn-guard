@@ -10,13 +10,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime
 from urllib.parse import quote, urlencode
 
 if sys.platform == "win32":
     import msvcrt
-    import threading
 else:
     import fcntl
     import select
@@ -28,6 +28,7 @@ UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 VALID_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 BACKOFF_SECONDS = (15, 30, 60, 120, 300, 600, 900)
 MAX_RETRY_WINDOW = 26 * 3600
+MAX_LOCK_FALLBACKS = 4
 
 
 def use_utf8_stdio():
@@ -72,6 +73,10 @@ NON_TRANSIENT_ERROR = re.compile(
     r"(?:last status|unexpected status|http(?: status)?|status)\s*[:=]?\s*(?:400|401|403|404)\b"
     r"|\b(?:401\s+unauthorized|403\s+forbidden|authentication_error|permission_error|billing_error|invalid_request_error)\b"
     r"|发现需核实授权",
+    re.I,
+)
+THREAD_LOCKED = re.compile(
+    r"already has an active writer|thread-store conflict",
     re.I,
 )
 PRIVATE = re.compile(r"[\x00-\x08\x0e-\x1f]|\x60\x60\x60|://|@|[/\\](?:Users|home|var|private|tmp)[/\\]|"
@@ -318,14 +323,16 @@ class Session:
             if text == PROMPT:
                 self.from_handoff = True
                 return
-            match = re.match(r'原会话因 Pirten 累计调用到限而中断。本地记录 (\d{1,6}) 次', text)
+            match = re.match(
+                r'(?:原会话因 Pirten 累计调用到限而中断|原续接会话因 Pirten HTTP 429 限流中断且原会话已被占用)。本地记录 (\d{1,6}) 次',
+                text)
             if match and len(text) <= 6000:
                 try:
                     tasks = json.loads(text.partition('\n')[2])
                 except (ValueError, RecursionError):
                     tasks = None
                 if (isinstance(tasks, list) and 0 < len(tasks) <= 32 and all(isinstance(t, str) for t in tasks)
-                        and text == recovery_prompt(int(match[1]), tasks)):
+                        and text in (recovery_prompt(int(match[1]), tasks), rate_limit_recovery_prompt(int(match[1]), tasks))):
                     self.inherited = True
                     self.inherited_prompt = text
                     for task in tasks:
@@ -339,8 +346,8 @@ class Session:
     def add_request(self, text):
         # Never trim away a qualification, include tool text or relay a mixed-media request.
         if (not text or len(text) > 400 or PRIVATE.search(text)
-                or text.startswith(('<', '#', '原会话因 Pirten', '请先阅读项目根目录的 HANDOFF.md',
-                                    '上一次请求触发 HTTP 429'))):
+                or text.startswith(('<', '#', '原会话因 Pirten', '原续接会话因 Pirten',
+                                    '请先阅读项目根目录的 HANDOFF.md', '上一次请求触发 HTTP 429'))):
             self.unsafe = True
             return
         if STOP_REQUEST.search(text):
@@ -361,7 +368,7 @@ class Session:
                 or not self.model or ((self.inherited or self.from_handoff) and not self.calls)):
             return 11, None
         if self.from_handoff and not self.requests and current and current[0] <= self.started:
-            if history and history.get(current[1]) in ('completed', 'uncertain', 'starting'):
+            if history and history.get(current[1]) in ('completed', 'uncertain', 'starting', 'retrying'):
                 return 9, PROMPT
         if (not self.requests or (len(self.requests) == self.request_count and not self.retried)
                 or sum(map(len, self.requests)) > 900):
@@ -374,6 +381,13 @@ def recovery_prompt(calls, requests):
                    '以最后的纠偏为准。旧 HANDOFF.md 可能过期。先检查当前 Git 状态、已有结果和正在运行的操作。'
                    '仅继续可核实、已授权且未完成的步骤，禁止重放已执行的工具、提交、发布或付款；'
                    '目标、进度或授权不清楚时先请用户确认。\n' + json.dumps(requests, ensure_ascii=False))
+
+
+def rate_limit_recovery_prompt(calls, requests):
+    return (f'原续接会话因 Pirten HTTP 429 限流中断且原会话已被占用。本地记录 {calls} 次用量事件，未发现待返回工具。以下是同项目用户任务记录，按顺序核对目标与授权，'
+            '以最后的纠偏为准。旧 HANDOFF.md 可能过期。先检查当前 Git 状态、已有结果和正在运行的操作。'
+            '仅继续可核实、已授权且未完成的步骤，禁止重放已执行的工具、提交、发布或付款；'
+            '目标、进度或授权不清楚时先请用户确认。\n' + json.dumps(requests, ensure_ascii=False))
 
 
 def completed_session(path, project, modified):
@@ -489,6 +503,15 @@ class RateLimit(Exception):
         self.opened = opened
 
 
+class ThreadLocked(Exception):
+    """CLI could not resume the continuation thread because another writer holds its lock."""
+
+    def __init__(self, thread_id=None, opened=False):
+        super().__init__("thread_locked")
+        self.thread_id = thread_id
+        self.opened = opened
+
+
 class LaunchUncertain(SystemExit):
     """CLI ended abnormally without a confirmed recoverable signal on stdout."""
 
@@ -497,6 +520,50 @@ class LaunchUncertain(SystemExit):
         self.thread_id = thread_id
         self.opened = opened
         self.non_transient = non_transient
+
+
+def should_show_thread(event):
+    kind = event.get("type")
+    if kind == "turn.completed":
+        return True
+    if kind in ("item.started", "item.completed"):
+        item = event.get("item")
+        return isinstance(item, dict) and item.get("type") not in ("error", "user_message")
+    return False
+
+
+def drain_stderr(stream, mirror=False, limit=8192):
+    chunks = []
+    signals = {"thread_locked": False}
+    if stream is None:
+        return None, chunks, signals
+
+    def reader():
+        total = 0
+        try:
+            while True:
+                line = stream.readline()
+                if not isinstance(line, str) or not line:
+                    break
+                if not signals["thread_locked"] and THREAD_LOCKED.search(line):
+                    signals["thread_locked"] = True
+                if mirror:
+                    try:
+                        sys.stderr.write(line)
+                        sys.stderr.flush()
+                    except OSError:
+                        pass
+                piece = line[-limit:]
+                chunks.append(piece)
+                total += len(piece)
+                while total > limit and len(chunks) > 1:
+                    total -= len(chunks.pop(0))
+        except (OSError, ValueError):
+            pass
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    return thread, chunks, signals
 
 
 def launch(binary, project, provider, model, effort=None, managed=False, show=False, recovery=None,
@@ -518,17 +585,22 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
     try:
         child = subprocess.Popen(command, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, text=True,
-                                 encoding="utf-8", errors="replace",
-                                 stderr=subprocess.DEVNULL if managed else None)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 encoding="utf-8", errors="replace")
     except OSError as exc:
         raise LaunchFailed("Codex 进程未能启动。") from exc
     with child as process:
+        stderr_thread, stderr_chunks, stderr_signals = drain_stderr(getattr(process, "stderr", None), mirror=not managed)
         if stdin_text:
-            with process.stdin:
-                process.stdin.write(stdin_text + "\n")
+            try:
+                with process.stdin:
+                    process.stdin.write(stdin_text + "\n")
+            except OSError as exc:
+                if not isinstance(exc, BrokenPipeError) and exc.errno not in (errno.EPIPE, errno.EINVAL):
+                    raise
         completed = False
         limited = False
+        saw_turn_started = False
         last_error = None
         turn_failed_error = None
         thread_id = resume_thread
@@ -538,33 +610,46 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                 event = json.loads(line)
             except ValueError:
                 continue
-            if event.get("type") == "thread.started" and not thread_id:
+            etype = event.get("type")
+            if etype == "thread.started" and not thread_id:
                 thread_id = event.get("thread_id")
                 print("新会话", thread_id, flush=True)
-            elif show and thread_id and event.get("type") in ("turn.started", "item.started", "item.completed", "turn.completed"):
+            if etype in ("turn.started", "turn.failed", "turn.completed"):
+                saw_turn_started = True
+            elif etype in ("item.started", "item.completed") and should_show_thread(event):
+                saw_turn_started = True
+            if show and thread_id and should_show_thread(event):
                 show = False
                 opened = True
                 show_thread(thread_id)
-            elif event.get("type") == "item.completed":
+            if etype == "item.completed":
                 item = event.get("item", {})
                 if not managed and item.get("type") == "agent_message":
                     print(item.get("text", ""), flush=True)
-            if event.get("type") == "turn.failed":
+            if etype == "turn.failed":
                 err = event.get("error") if isinstance(event.get("error"), dict) else event
                 turn_failed_error = err
                 limited = limited or limit_error(err) or limit_error(event)
-            elif event.get("type") == "error":
+            elif etype == "error":
                 err = event.get("error") if isinstance(event.get("error"), dict) else event
                 last_error = err
                 limited = limited or limit_error(err) or limit_error(event)
-            if event.get("type") == "turn.completed":
+            if etype == "turn.completed":
                 completed = True
         code = process.wait()
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=2)
+        stderr_text = "".join(list(stderr_chunks))
         final_error = turn_failed_error if turn_failed_error is not None else last_error
         if limited and not completed:
             raise SessionLimit()
         if not completed and rate_limit_error(final_error):
             raise RateLimit(thread_id, opened)
+        locked_stdout = (isinstance(final_error, dict) and isinstance(final_error.get("message"), str)
+                         and THREAD_LOCKED.search(final_error["message"]))
+        if code and not completed and resume_thread and not saw_turn_started and (
+                stderr_signals["thread_locked"] or THREAD_LOCKED.search(stderr_text) or locked_stdout):
+            raise ThreadLocked(thread_id, opened)
         if code or not completed:
             raise LaunchUncertain("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。",
                                   thread_id=thread_id, opened=opened, non_transient=non_transient_error(final_error))
@@ -837,6 +922,19 @@ def load_retry(path):
         raise ValueError("invalid retry attempts")
     if not isinstance(opened, bool):
         raise ValueError("invalid retry opened flag")
+    abandoned = data.get("abandoned_threads")
+    if abandoned is not None:
+        if not isinstance(abandoned, list) or len(abandoned) > MAX_LOCK_FALLBACKS:
+            raise ValueError("invalid retry abandoned_threads")
+        for entry in abandoned:
+            if not isinstance(entry, dict):
+                raise ValueError("invalid retry abandoned thread entry")
+            if not valid_thread_id(entry.get("id")):
+                raise ValueError("invalid retry abandoned thread id")
+            if entry.get("relpath") is not None and not valid_relpath_value(entry.get("relpath")):
+                raise ValueError("invalid retry abandoned thread relpath")
+            if not valid_thread_snapshot(entry.get("state")):
+                raise ValueError("invalid retry abandoned thread state")
     return data
 
 
@@ -934,12 +1032,135 @@ def schedule_rate_limit_retry(path, retry_path, history, current, project, candi
         "next_retry_at": next_retry_at,
         "opened": bool((retry and retry.get("opened")) or exc.opened),
     }
+    abandoned = list(retry.get("abandoned_threads") or []) if retry else []
+    if abandoned:
+        next_retry["abandoned_threads"] = abandoned
     save_retry(retry_path, next_retry)
     record_status(path, history, digest, "retrying")
     print("PIRTEN_RESULT 14", flush=True)
     mode_note = "复用原续接会话" if thread_id else "重新创建续接会话"
     print(f"触发 HTTP 429 限流，将在 {delay} 秒后自动重试（第 {attempts} 次，{mode_note}）。", flush=True)
     return next_retry
+
+
+def verify_abandoned_threads(retry, sessions, project):
+    excluded = set()
+    for entry in retry.get("abandoned_threads") or []:
+        ab_file, ab_child, _ = inspect_child_thread(sessions, project, entry["id"], entry.get("relpath"))
+        if ab_file is None:
+            return ("cancel", 12, "uncertain", "原续接会话文件已移除，已取消 429 自动重试。")
+        if ab_child is not None and not ab_child.complete and ab_child.offset > 0:
+            return ("wait", None, None, None)
+        if not thread_unchanged(ab_file, ab_child, entry["state"]):
+            return ("cancel", 12, "uncertain", "检测到旧续接会话已有更新，已取消 429 自动重试。")
+        excluded.add(entry["id"])
+    return ("ok", excluded, None, None)
+
+
+def prepare_locked_thread_fallback(retry, sessions, project, target, history, desktop, disconnected):
+    if disconnected(2):
+        return ("disconnected", None, None, None)
+    if (retry is None or sessions is None or desktop
+            or not (project / ".git").exists() or project.resolve() != project):
+        return ("cancel", None, "uncertain", "原续接会话正被占用，交接结果待核对，请检查 Codex 会话，避免重复执行。")
+    abandoned = list(retry.get("abandoned_threads") or [])
+    if len(abandoned) >= MAX_LOCK_FALLBACKS:
+        return ("cancel", None, "uncertain", "原续接会话多次被占用，交接结果待核对，请检查 Codex 会话，避免重复执行。")
+    thread_id = retry.get("thread_id")
+    thread_file, child, _ = inspect_child_thread(sessions, project, thread_id, retry.get("thread_relpath"))
+    if thread_file is None or child is None:
+        return ("cancel", None, "uncertain", "原续接会话正被占用且状态无法核对，交接结果待核对，请检查 Codex 会话，避免重复执行。")
+    if not child.complete:
+        if child.offset > 0:
+            return ("defer", None, None, None)
+        return ("cancel", None, "uncertain", "原续接会话正被占用且状态无法核对，交接结果待核对，请检查 Codex 会话，避免重复执行。")
+    saved_state = retry.get("thread_state")
+    if saved_state is not None:
+        if not thread_unchanged(thread_file, child, saved_state):
+            status = ("completed" if not child.active and not child.pending and not child.stopped
+                      and not child.unsafe and not child.mixed and not child.failed
+                      and not child.limited and not child.rate_limited else "uncertain")
+            return ("cancel", 12, status, "检测到原续接会话已有更新，已取消 429 自动重试。")
+    elif (child.active or child.pending or child.stopped or child.unsafe or child.mixed
+            or child.confirmed or child.limited or not child.rate_limited):
+        status = ("completed" if not child.active and not child.pending and not child.stopped
+                  and not child.unsafe and not child.mixed and not child.failed
+                  and not child.limited and not child.rate_limited else "uncertain")
+        return ("cancel", 12, status, "原续接会话状态已变化，已取消 429 自动重试。")
+    ab_action, ab_first, ab_second, ab_third = verify_abandoned_threads(retry, sessions, project)
+    if ab_action == "wait":
+        return ("defer", None, None, None)
+    if ab_action != "ok":
+        return ("cancel", ab_first or 12, ab_second or "uncertain",
+                ab_third or "旧续接会话状态已变化，交接结果待核对，请检查 Codex 会话，避免重复执行。")
+    now = time.time()
+    scan_since = min(now - 3600, max(retry["guard_since"], now - MAX_RETRY_WINDOW - 3600))
+    recent = changed_sessions(sessions, project, {}, scan_since)
+    excluded = ({retry["source_session_id"], thread_id} | ab_first) - {None, ""}
+    guard_since = retry["guard_since"]
+    if any(s.session_id not in excluded and (
+            s.started >= guard_since or s.finished >= guard_since
+            or (s.active and s.observed >= guard_since)) for s in recent):
+        return ("cancel", 12, "uncertain", "检测到项目已有更新会话，已取消 429 自动重试。")
+    try:
+        current = handoff(target)
+    except (OSError, UnicodeError):
+        current = None
+    fallback_source = None
+    if retry["kind"] == "handoff":
+        if current != (retry["handoff_mtime"], retry["digest"]):
+            status = "failed" if child.calls == 0 else "uncertain"
+            return ("cancel", 12, status, "HANDOFF.md 已更新，已取消旧的 429 自动重试。")
+        fallback_prompt = None
+    elif child.calls == 0:
+        source_file = resolve_relpath(sessions, retry["source_relpath"])
+        if source_file is None and retry.get("source_session_id"):
+            source_file = find_session_file(sessions, project, retry["source_session_id"])
+        if source_file is None:
+            return ("cancel", 12, "uncertain", "原会话记录已变化，已取消 429 自动重试。")
+        try:
+            source = Session(source_file, project)
+            source.read()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return ("cancel", 11, "uncertain", "原会话记录无法读取，已取消 429 自动重试。")
+        if retry["source_state"] is not None and not thread_unchanged(
+                source_file, source, retry["source_state"], expect_limited=True):
+            return ("cancel", 12, "uncertain", "原会话记录已变化，已取消 429 自动重试。")
+        status, fallback_prompt = source.recovery(current, history)
+        if status != 9 or not fallback_prompt or (fallback_prompt == PROMPT and current != handoff(target)):
+            return ("cancel", status or 11, "uncertain", "原会话不再满足自动续接条件，已取消 429 自动重试。")
+        fallback_source = source
+    else:
+        if child.from_handoff and not child.requests and current and current[0] <= child.started:
+            if history and history.get(current[1]) in ("completed", "uncertain", "starting", "retrying"):
+                fallback_prompt = PROMPT
+                fallback_source = child
+            else:
+                return ("cancel", 11, "uncertain", "原续接会话不再满足自动续接条件，已取消 429 自动重试。")
+        elif child.requests and sum(map(len, child.requests)) <= 900:
+            fallback_prompt = rate_limit_recovery_prompt(child.calls, child.requests)
+            fallback_source = child
+        else:
+            return ("cancel", 11, "uncertain", "原续接会话不再满足自动续接条件，已取消 429 自动重试。")
+    locked_snapshot = thread_snapshot(thread_file, child)
+    if locked_snapshot is None:
+        return ("cancel", None, "uncertain", "原续接会话状态无法快照，交接结果待核对，请检查 Codex 会话，避免重复执行。")
+    if valid_thread_id(thread_id) and not any(entry["id"] == thread_id for entry in abandoned):
+        abandoned.append({
+            "id": thread_id,
+            "relpath": safe_relpath(sessions, thread_file),
+            "state": locked_snapshot,
+        })
+    fallback_retry = dict(retry)
+    fallback_retry.update({
+        "thread_id": None,
+        "thread_relpath": None,
+        "thread_state": None,
+        "thread_calls": 0,
+        "opened": False,
+        "abandoned_threads": abandoned,
+    })
+    return ("fallback", fallback_prompt, fallback_retry, fallback_source)
 
 
 def resume_once(path, history, current, project, binary, candidate, managed, desktop, show, disconnected,
@@ -954,7 +1175,9 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
     entry_kind = retry["kind"] if retry else (kind or ("limit" if recovery else "handoff"))
     resume_thread = retry.get("thread_id") if retry else None
     launch_show = show and not (retry and retry.get("opened"))
-    for attempt in range(2):
+    locked_fallback_used = False
+    launch_failures = 0
+    while True:
         if retry_file.exists():
             clear_retry(retry_file)
         record_status(path, history, digest, "starting")
@@ -965,7 +1188,7 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
                 launch(binary, project, *candidate, managed=managed, show=launch_show,
                        recovery=RETRY_PROMPT, resume_thread=resume_thread)
             else:
-                launch(binary, project, *candidate, managed=managed, show=show, recovery=recovery)
+                launch(binary, project, *candidate, managed=managed, show=launch_show, recovery=recovery)
         except SessionLimit:
             record_status(path, history, digest, "completed")
             print("续接会话到限，正在自动核对下一次交接。", flush=True)
@@ -973,9 +1196,40 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
         except RateLimit as exc:
             return schedule_rate_limit_retry(path, retry_file, history, current, project, candidate, managed,
                                              session, sessions, retry, entry_kind, exc)
+        except ThreadLocked:
+            if locked_fallback_used or not resume_thread or retry is None:
+                record_status(path, history, digest, "uncertain")
+                print("原续接会话正被占用，交接结果待核对，请检查 Codex 会话，避免重复执行。", flush=True)
+                if not managed:
+                    raise SystemExit(1)
+                return None
+            action, first, second, third = prepare_locked_thread_fallback(
+                retry, sessions, project, project / "HANDOFF.md", history, desktop, disconnected)
+            if action in ("disconnected", "defer"):
+                save_retry(retry_file, retry)
+                record_status(path, history, digest, "retrying")
+                return retry
+            if action != "fallback":
+                record_status(path, history, digest, second or "uncertain")
+                if first:
+                    print("PIRTEN_RESULT", first, flush=True)
+                print(third or "原续接会话正被占用，交接结果待核对，请检查 Codex 会话，避免重复执行。", flush=True)
+                if not managed:
+                    raise SystemExit(1)
+                return None
+            locked_fallback_used = True
+            retry = second
+            resume_thread = None
+            recovery = first
+            if third is not None:
+                session = third
+            launch_show = show
+            print("原续接会话正被桌面端占用，正在新建 Codex 会话继续重试。", flush=True)
+            continue
         except LaunchFailed:
+            launch_failures += 1
             record_status(path, history, digest, "failed")
-            if attempt:
+            if launch_failures >= 2:
                 print("Codex 启动失败，请检查安装和权限后手动续接。", flush=True)
                 if not managed:
                     raise SystemExit(1)
@@ -1031,7 +1285,10 @@ def check_pending_retry(retry, now, recent, sessions, project, target, current, 
         return ("cancel", 13, "uncertain", "已切换为草稿模式，已取消 429 自动重试。")
     if now - retry["first_failed_at"] >= MAX_RETRY_WINDOW:
         return ("cancel", 15, "uncertain", "持续触发 HTTP 429 限流已超过自动重试窗口，已停止自动重试，请稍后核对。")
-    excluded = {retry["source_session_id"], retry["thread_id"]} - {None, ""}
+    ab_action, ab_first, ab_second, ab_third = verify_abandoned_threads(retry, sessions, project)
+    if ab_action != "ok":
+        return (ab_action, ab_first, ab_second, ab_third)
+    excluded = ({retry["source_session_id"], retry["thread_id"]} | ab_first) - {None, ""}
     guard_since = retry["guard_since"]
     if any(s.session_id not in excluded and (
             s.started >= guard_since or s.finished >= guard_since
@@ -1048,7 +1305,7 @@ def check_pending_retry(retry, now, recent, sessions, project, target, current, 
         if retry["thread_state"] is not None:
             if thread_file is None:
                 return ("cancel", 12, "uncertain", "原续接会话文件已移除，已取消 429 自动重试。")
-            if thread_child is not None and not thread_child.complete:
+            if thread_child is not None and not thread_child.complete and thread_child.offset > 0:
                 return ("wait", None, None, None)
             if not thread_unchanged(thread_file, thread_child, retry["thread_state"]):
                 return ("cancel", 12, "completed", "检测到原续接会话已有更新，已取消 429 自动重试。")

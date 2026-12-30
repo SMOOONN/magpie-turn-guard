@@ -1,4 +1,5 @@
 import errno
+import io
 import os
 import subprocess
 import sys
@@ -482,7 +483,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 patch('shutil.which', return_value=None), \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
-            scope['show_thread'].assert_called_once_with(self.thread_id)
+            scope['show_thread'].assert_not_called()
 
         self.assertEqual(len(calls), 2)
         self.assertNotIn('resume', calls[0][0])
@@ -496,7 +497,7 @@ class RateLimitRetryTests(unittest.TestCase):
         self.assertEqual(list(history.values()), ['retrying'])
         self.assertEqual(retry_data['attempts'], 2)
         self.assertEqual(retry_data['thread_id'], self.thread_id)
-        self.assertTrue(retry_data['opened'])
+        self.assertFalse(retry_data['opened'])
         self.assertNotIn('继续验证手机页面', retry_path.read_text(encoding='utf-8'))
         self.assertGreaterEqual(retry_data['next_retry_at'] - (self.now + 16), 30)
 
@@ -521,7 +522,7 @@ class RateLimitRetryTests(unittest.TestCase):
                 patch('shutil.which', return_value=None), \
                 patch('time.time', side_effect=lambda: clock[0]):
             runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
-            scope['show_thread'].assert_not_called()
+            scope['show_thread'].assert_called_once_with(self.thread_id)
 
         self.assertEqual(len(calls), 3)
         self.assertEqual(calls[2][0][-2:], [self.thread_id, '-'])
@@ -860,6 +861,9 @@ class RateLimitRetryTests(unittest.TestCase):
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5)
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
         lines = calls_file.read_text(encoding='utf-8').splitlines()
         self.assertEqual(len(lines), 1, lines)
         self.assertIn(f'resume {self.thread_id} -', lines[0])
@@ -1097,3 +1101,514 @@ class RateLimitRetryTests(unittest.TestCase):
             handoff_retry, self.now + 2, [source], self.root / 'sessions', self.project,
             self.project / 'HANDOFF.md', (self.now + 1, 'b' * 64), history, False)
         self.assertEqual((action, code, status), ('cancel', 12, 'failed'))
+
+    def test_show_thread_waits_for_real_progress_and_skips_config_warnings(self):
+        with patch('subprocess.Popen') as spawn, patch('subprocess.run') as opener:
+            proc = spawn.return_value.__enter__.return_value
+            proc.stdout = [
+                json.dumps({'type': 'thread.started', 'thread_id': self.thread_id}),
+                json.dumps({'type': 'item.completed', 'item': {'id': 'item_0', 'type': 'error', 'severity': 'warning', 'message': 'deprecated setting'}}),
+                json.dumps({'type': 'turn.started'}),
+                json.dumps({'type': 'error', 'message': 'exceeded retry limit, last status: 429 Too Many Requests'}),
+                json.dumps({'type': 'turn.failed', 'error': {'message': 'exceeded retry limit, last status: 429 Too Many Requests'}}),
+            ]
+            proc.stderr = io.StringIO('')
+            proc.wait.return_value = 1
+            with self.assertRaises(runner['RateLimit']) as raised:
+                runner['launch']('codex', self.project, 'magpie', 'pirten/demo', 'high', managed=True, show=True)
+            self.assertEqual(raised.exception.thread_id, self.thread_id)
+            self.assertFalse(raised.exception.opened)
+            opener.assert_not_called()
+
+        # Non-managed show=True still prints agent_message even on the item that triggers show_thread.
+        printed = []
+        with patch('subprocess.Popen') as spawn, patch('subprocess.run') as opener, \
+                patch('builtins.print', side_effect=lambda *args, **kw: printed.append(' '.join(map(str, args)))):
+            proc = spawn.return_value.__enter__.return_value
+            proc.stdout = [
+                json.dumps({'type': 'thread.started', 'thread_id': self.thread_id}),
+                json.dumps({'type': 'turn.started'}),
+                json.dumps({'type': 'item.completed', 'item': {'id': 'item_1', 'type': 'agent_message', 'text': '已完成校验'}}),
+                json.dumps({'type': 'turn.completed'}),
+            ]
+            proc.stderr = io.StringIO('')
+            proc.wait.return_value = 0
+            runner['launch']('codex', self.project, 'magpie', 'pirten/demo', 'high', managed=False, show=True)
+            opener.assert_called_once()
+            self.assertIn('已完成校验', printed)
+
+    def test_locked_empty_thread_falls_back_to_fresh_thread_and_tracks_abandoned(self):
+        state_path, retry_path = self.state_paths()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        source = runner['Session'](self.source_file, self.project)
+        source.read()
+        digest = runner['recovery_id'](source)
+        initial_prompt = source.recovery()[1]
+
+        # Legacy thread T1 hit 429 at 0 calls and is now exclusively locked by Codex Desktop.
+        locked_file = self.child_path(self.thread_id)
+        self.write_jsonl(locked_file, [
+            self.make_record(self.now - 5, 'session_meta', cwd=str(self.project), source='exec',
+                             model_provider='magpie', id=self.thread_id),
+            self.make_record(self.now - 5, 'event_msg', type='task_started', turn_id='t1'),
+            self.make_record(self.now - 5, 'turn_context', model='pirten/demo', cwd=str(self.project),
+                             turn_id='t1', effort='high'),
+            self.make_record(self.now - 5, 'response_item', type='message', role='user', content=initial_prompt),
+            self.make_record(self.now - 4, 'event_msg', type='task_complete', turn_id='t1', error={
+                'message': 'exceeded retry limit, last status: 429 Too Many Requests',
+                'codex_error_info': {'response_too_many_failed_attempts': {'http_status_code': 429}},
+            }),
+            self.make_record(self.now - 3.8, 'event_msg', type='thread_settings_applied', thread_id=self.thread_id),
+        ], mtime=self.now - 3.8)
+        runner['record_status'](state_path, {}, digest, 'uncertain')
+
+        clock = [self.now]
+        calls = []
+        fresh_file = self.child_path(self.thread_id_2)
+        fresh_records = []
+
+        def fake_popen(command, **kwargs):
+            proc = Mock()
+            proc.__enter__ = Mock(return_value=proc)
+            proc.__exit__ = Mock(return_value=False)
+            written = []
+            proc.stdin = Mock()
+            proc.stdin.__enter__ = Mock(return_value=proc.stdin)
+            proc.stdin.__exit__ = Mock(return_value=False)
+            attempt_no = len(calls) + 1
+            calls.append((list(command), written))
+
+            if attempt_no == 1:
+                # Simulate Codex Desktop holding thread-writer-locks/<T1>.lock and closing stdin early.
+                proc.stdin.write.side_effect = BrokenPipeError()
+                proc.stdout = []
+                proc.stderr = io.StringIO(
+                    f'ERROR codex_core::session: thread-store conflict: thread {self.thread_id} already has an active writer\n'
+                    f'Error: thread/resume: thread/resume failed: thread {self.thread_id} already has an active writer (code -32600)\n'
+                )
+                proc.wait.return_value = 1
+                return proc
+
+            proc.stdin.write.side_effect = written.append
+            proc.stderr = io.StringIO('')
+
+            def write_fresh_turn(ok):
+                ts = clock[0]
+                if not fresh_records:
+                    fresh_records.append(self.make_record(ts, 'session_meta', cwd=str(self.project), source='exec',
+                                                          model_provider='magpie', id=self.thread_id_2))
+                tid = f'fresh-turn-{attempt_no}'
+                fresh_records.append(self.make_record(ts, 'event_msg', type='task_started', turn_id=tid))
+                fresh_records.append(self.make_record(ts, 'turn_context', model='pirten/demo', cwd=str(self.project),
+                                                      turn_id=tid, effort='high'))
+                prompt_text = ''.join(written).strip() or runner['PROMPT']
+                fresh_records.append(self.make_record(ts, 'response_item', type='message', role='user', content=prompt_text))
+                if ok:
+                    fresh_records.append(self.make_record(ts + 1, 'event_msg', type='token_count'))
+                    fresh_records.append(self.make_record(ts + 1, 'event_msg', type='task_complete', turn_id=tid,
+                                                          last_agent_message='done'))
+                else:
+                    fresh_records.append(self.make_record(ts + 1, 'event_msg', type='task_complete', turn_id=tid, error={
+                        'message': 'exceeded retry limit, last status: 429 Too Many Requests',
+                        'codex_error_info': {'response_too_many_failed_attempts': {'http_status_code': 429}},
+                    }))
+                self.write_jsonl(fresh_file, fresh_records, mtime=ts + 1)
+
+            if attempt_no == 2:
+                # Fallback fresh thread T2 also hits 429 immediately; must stay unopened/unlocked.
+                proc.stdout = [
+                    json.dumps({'type': 'thread.started', 'thread_id': self.thread_id_2}),
+                    json.dumps({'type': 'turn.started'}),
+                    json.dumps({'type': 'error', 'message': 'exceeded retry limit, last status: 429 Too Many Requests'}),
+                    json.dumps({'type': 'turn.failed', 'error': {'message': 'exceeded retry limit, last status: 429 Too Many Requests'}}),
+                ]
+                proc.wait.side_effect = lambda: (write_fresh_turn(False), 1)[1]
+            else:
+                # After restart, resuming T2 succeeds and opens T2 in Desktop once.
+                proc.stdout = [
+                    json.dumps({'type': 'thread.started', 'thread_id': self.thread_id_2}),
+                    json.dumps({'type': 'turn.started'}),
+                    json.dumps({'type': 'item.started', 'item': {'id': 'i1', 'type': 'reasoning'}}),
+                    json.dumps({'type': 'turn.completed'}),
+                ]
+                proc.wait.side_effect = lambda: (write_fresh_turn(True), 0)[1]
+            return proc
+
+        step1 = [0]
+
+        def disconnect_one(timeout):
+            if timeout == 0:
+                return False
+            step1[0] += 1
+            if step1[0] == 1:
+                clock[0] = self.now + 16
+                return False
+            if step1[0] == 2:
+                # Inside prepare_locked_thread_fallback's 2s safety wait.
+                clock[0] = self.now + 18
+                return False
+            return True
+
+        with patch('subprocess.Popen', side_effect=fake_popen), \
+                patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_one,
+                           show_thread=Mock()) as scope, \
+                patch('shutil.which', return_value=None), \
+                patch('time.time', side_effect=lambda: clock[0]):
+            runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
+            scope['show_thread'].assert_not_called()
+
+        self.assertEqual(len(calls), 2)
+        self.assertIn('resume', calls[0][0])
+        self.assertEqual(calls[0][0][-2:], [self.thread_id, '-'])
+        self.assertNotIn('resume', calls[1][0])
+        self.assertEqual(''.join(calls[1][1]).strip(), initial_prompt)
+
+        retry_data = json.loads(retry_path.read_text(encoding='utf-8'))
+        self.assertEqual(retry_data['thread_id'], self.thread_id_2)
+        self.assertEqual(retry_data['attempts'], 2)
+        self.assertFalse(retry_data['opened'])
+        self.assertEqual([e['id'] for e in retry_data['abandoned_threads']], [self.thread_id])
+
+        # Restart watcher: T1 stays excluded because unchanged; resumes T2 and succeeds.
+        step2 = [0]
+
+        def disconnect_two(timeout):
+            if timeout == 0:
+                return False
+            step2[0] += 1
+            if step2[0] == 1:
+                clock[0] = self.now + 60
+                return False
+            return True
+
+        with patch('subprocess.Popen', side_effect=fake_popen), \
+                patch.dict(runner['watch'].__globals__, watch_stdin=lambda: disconnect_two,
+                           show_thread=Mock()) as scope, \
+                patch('shutil.which', return_value=None), \
+                patch('time.time', side_effect=lambda: clock[0]):
+            runner['watch'](self.project, self.root, 'mock', managed=True, desktop=False, show=True)
+            scope['show_thread'].assert_called_once_with(self.thread_id_2)
+
+        self.assertEqual(len(calls), 3)
+        self.assertIn('resume', calls[2][0])
+        self.assertEqual(calls[2][0][-2:], [self.thread_id_2, '-'])
+        self.assertEqual(''.join(calls[2][1]).strip(), runner['RETRY_PROMPT'])
+        self.assertFalse(retry_path.exists())
+        self.assertEqual(json.loads(state_path.read_text(encoding='utf-8'))[digest], 'completed')
+
+    def test_locked_mid_session_thread_falls_back_and_chains_at_limit(self):
+        state_path, retry_path = self.state_paths()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        source = runner['Session'](self.source_file, self.project)
+        source.read()
+        digest = runner['recovery_id'](source)
+        initial_prompt = source.recovery()[1]
+
+        # T1 made 5 real calls before hitting 429 and being locked by Codex Desktop.
+        locked_file = self.child_path(self.thread_id)
+        records = [
+            self.make_record(self.now, 'session_meta', cwd=str(self.project), source='exec',
+                             model_provider='magpie', id=self.thread_id),
+            self.make_record(self.now, 'event_msg', type='task_started', turn_id='t1'),
+            self.make_record(self.now, 'turn_context', model='pirten/demo', cwd=str(self.project),
+                             turn_id='t1', effort='high'),
+            self.make_record(self.now, 'response_item', type='message', role='user', content=initial_prompt),
+        ]
+        for idx in range(5):
+            records.append(self.make_record(self.now + 1 + idx, 'event_msg', type='token_count'))
+        records.append(self.make_record(self.now + 10, 'event_msg', type='task_complete', turn_id='t1', error={
+            'message': 'exceeded retry limit, last status: 429 Too Many Requests',
+            'codex_error_info': {'response_too_many_failed_attempts': {'http_status_code': 429}},
+        }))
+        self.write_jsonl(locked_file, records, mtime=self.now + 10)
+
+        history = {}
+        with patch('time.time', return_value=self.now + 11):
+            saved = runner['schedule_rate_limit_retry'](
+                state_path, retry_path, history, (source.finished, digest), self.project,
+                ('magpie', 'pirten/demo', 'high'), True, source, self.root / 'sessions', None, 'limit',
+                runner['RateLimit'](self.thread_id, True))
+        self.assertIsNotNone(saved)
+        self.assertEqual(saved['thread_calls'], 5)
+
+        sent = []
+
+        def fake_popen(command, **kwargs):
+            proc = Mock()
+            proc.__enter__ = Mock(return_value=proc)
+            proc.__exit__ = Mock(return_value=False)
+            written = []
+            proc.stdin = Mock()
+            proc.stdin.__enter__ = Mock(return_value=proc.stdin)
+            proc.stdin.__exit__ = Mock(return_value=False)
+            proc.stdin.write.side_effect = written.append
+            sent.append((list(command), written))
+            if len(sent) == 1:
+                proc.stdout = []
+                proc.stderr = io.StringIO(
+                    f'Error: thread/resume: thread {self.thread_id} already has an active writer (code -32600)\n')
+                proc.wait.return_value = 1
+            else:
+                proc.stdout = [
+                    json.dumps({'type': 'thread.started', 'thread_id': self.thread_id_2}),
+                    json.dumps({'type': 'turn.started'}),
+                    json.dumps({'type': 'turn.completed'}),
+                ]
+                proc.stderr = io.StringIO('')
+                proc.wait.return_value = 0
+            return proc
+
+        with patch('subprocess.Popen', side_effect=fake_popen), patch('time.time', return_value=self.now + 30):
+            res = runner['resume_once'](
+                state_path, history, (source.finished, digest), self.project, 'codex',
+                ('magpie', 'pirten/demo', 'high'), True, False, False, lambda _: False,
+                recovery=runner['RETRY_PROMPT'], sessions=self.root / 'sessions',
+                retry_path=retry_path, retry=saved, kind='limit')
+        self.assertIsNone(res)
+        self.assertEqual(history[digest], 'completed')
+        self.assertEqual(len(sent), 2)
+        fallback_prompt = ''.join(sent[1][1]).strip()
+        self.assertEqual(fallback_prompt, runner['rate_limit_recovery_prompt'](5, ['继续验证手机页面']))
+
+        # Verify Session parses rate_limit_recovery_prompt without nesting and chains if T2 later hits 100 calls.
+        t2_file = self.child_path(self.thread_id_2)
+        t2_records = [
+            self.make_record(self.now + 31, 'session_meta', cwd=str(self.project), source='exec',
+                             model_provider='magpie', id=self.thread_id_2),
+            self.make_record(self.now + 31, 'event_msg', type='task_started', turn_id='t2-1'),
+            self.make_record(self.now + 31, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='t2-1'),
+            self.make_record(self.now + 31, 'response_item', type='message', role='user', content=fallback_prompt),
+        ]
+        for idx in range(100):
+            t2_records.append(self.make_record(self.now + 32 + idx * 0.1, 'event_msg', type='token_count'))
+        t2_records.append(self.make_record(self.now + 50, 'event_msg', type='task_complete', turn_id='t2-1', error={
+            'message': 'Pirten 开发者计划: 当前会话已达 100 轮上限 (HTTP 400, invalid_request_error)',
+            'codex_error_info': 'other',
+        }))
+        self.write_jsonl(t2_file, t2_records, mtime=self.now + 50)
+        parsed = runner['Session'](t2_file, self.project)
+        parsed.read()
+        self.assertTrue(parsed.inherited)
+        self.assertEqual(parsed.requests, ['继续验证手机页面'])
+        status, next_prompt = parsed.recovery()
+        self.assertEqual(status, 9)
+        self.assertEqual(next_prompt, runner['recovery_prompt'](100, ['继续验证手机页面']))
+
+    def test_locked_thread_fallback_guards_takeover_abandoned_edit_disconnect_and_cap(self):
+        state_path, retry_path = self.state_paths()
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        source = runner['Session'](self.source_file, self.project)
+        source.read()
+        digest = runner['recovery_id'](source)
+        initial_prompt = source.recovery()[1]
+        locked_file = self.child_path(self.thread_id)
+        base_records = [
+            self.make_record(self.now, 'session_meta', cwd=str(self.project), source='exec',
+                             model_provider='magpie', id=self.thread_id),
+            self.make_record(self.now, 'event_msg', type='task_started', turn_id='t1'),
+            self.make_record(self.now, 'turn_context', model='pirten/demo', cwd=str(self.project),
+                             turn_id='t1', effort='high'),
+            self.make_record(self.now, 'response_item', type='message', role='user', content=initial_prompt),
+            self.make_record(self.now + 1, 'event_msg', type='task_complete', turn_id='t1', error={
+                'message': 'exceeded retry limit, last status: 429 Too Many Requests',
+                'codex_error_info': {'response_too_many_failed_attempts': {'http_status_code': 429}},
+            }),
+        ]
+        self.write_jsonl(locked_file, base_records, mtime=self.now + 1)
+        history = {}
+        with patch('time.time', return_value=self.now + 2):
+            saved = runner['schedule_rate_limit_retry'](
+                state_path, retry_path, history, (source.finished, digest), self.project,
+                ('magpie', 'pirten/demo', 'high'), True, source, self.root / 'sessions', None, 'limit',
+                runner['RateLimit'](self.thread_id, True))
+
+        # 1. Host disconnect during 2s safety wait preserves retry file and 'retrying' status.
+        with patch('subprocess.Popen') as spawn:
+            proc = spawn.return_value.__enter__.return_value
+            proc.stdout = []
+            proc.stderr = io.StringIO(f'thread {self.thread_id} already has an active writer\n')
+            proc.wait.return_value = 1
+            res = runner['resume_once'](
+                state_path, history, (source.finished, digest), self.project, 'codex',
+                ('magpie', 'pirten/demo', 'high'), True, False, False, lambda _: True,
+                recovery=runner['RETRY_PROMPT'], sessions=self.root / 'sessions',
+                retry_path=retry_path, retry=saved, kind='limit')
+        self.assertIsNotNone(res)
+        self.assertTrue(retry_path.exists())
+        self.assertEqual(history[digest], 'retrying')
+
+        # 2. User completes T1 during the 2s wait -> cancels as completed without launching T2.
+        def mutate_on_wait(_):
+            updated = list(base_records) + [
+                self.make_record(self.now + 20, 'event_msg', type='task_started', turn_id='t2'),
+                self.make_record(self.now + 20, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='t2'),
+                self.make_record(self.now + 20, 'response_item', type='message', role='user', content='我来继续'),
+                self.make_record(self.now + 21, 'event_msg', type='task_complete', turn_id='t2', last_agent_message='done'),
+            ]
+            self.write_jsonl(locked_file, updated, mtime=self.now + 21)
+            return False
+
+        with patch('subprocess.Popen') as spawn, patch('time.time', return_value=self.now + 22):
+            proc = spawn.return_value.__enter__.return_value
+            proc.stdout = []
+            proc.stderr = io.StringIO(f'thread {self.thread_id} already has an active writer\n')
+            proc.wait.return_value = 1
+            res = runner['resume_once'](
+                state_path, history, (source.finished, digest), self.project, 'codex',
+                ('magpie', 'pirten/demo', 'high'), True, False, False, mutate_on_wait,
+                recovery=runner['RETRY_PROMPT'], sessions=self.root / 'sessions',
+                retry_path=retry_path, retry=saved, kind='limit')
+            self.assertEqual(spawn.call_count, 1)
+        self.assertIsNone(res)
+        self.assertEqual(history[digest], 'completed')
+        self.assertFalse(retry_path.exists())
+
+        # 3. Editing an abandoned thread cancels the active T2 retry.
+        self.write_jsonl(locked_file, base_records, mtime=self.now + 1)
+        t1_child = runner['Session'](locked_file, self.project)
+        t1_child.read()
+        t1_snap = runner['thread_snapshot'](locked_file, t1_child)
+        t2_retry = dict(saved, thread_id=self.thread_id_2, thread_relpath=None, thread_state=None,
+                        abandoned_threads=[{'id': self.thread_id, 'relpath': saved['thread_relpath'], 'state': t1_snap}])
+        self.write_jsonl(locked_file, list(base_records) + [
+            self.make_record(self.now + 30, 'event_msg', type='task_started', turn_id='t-edit'),
+            self.make_record(self.now + 30, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='t-edit'),
+            self.make_record(self.now + 30, 'response_item', type='message', role='user', content='手动接管'),
+            self.make_record(self.now + 31, 'event_msg', type='task_complete', turn_id='t-edit', last_agent_message='ok'),
+        ], mtime=self.now + 31)
+        action, code, status, _ = runner['check_pending_retry'](
+            t2_retry, self.now + 40, [source], self.root / 'sessions', self.project,
+            self.project / 'HANDOFF.md', None, {digest: 'retrying'}, False)
+        self.assertEqual((action, code, status), ('cancel', 12, 'uncertain'))
+
+        # 4. Cap on abandoned_threads prevents unbounded fallback loops and load_retry rejects malformed entries.
+        self.write_jsonl(locked_file, base_records, mtime=self.now + 1)
+        capped = dict(saved, abandoned_threads=[
+            {'id': f'44444444-4444-4444-8444-44444444444{i}', 'relpath': None, 'state': t1_snap}
+            for i in range(runner['MAX_LOCK_FALLBACKS'])
+        ])
+        action, _, status, _ = runner['prepare_locked_thread_fallback'](
+            capped, self.root / 'sessions', self.project, self.project / 'HANDOFF.md',
+            {digest: 'starting'}, False, lambda _: False)
+        self.assertEqual((action, status), ('cancel', 'uncertain'))
+
+        bad_retry = dict(saved, abandoned_threads=[{'id': 'not-a-uuid', 'relpath': None, 'state': t1_snap}])
+        retry_path.write_text(json.dumps(bad_retry), encoding='utf-8')
+        with self.assertRaises(ValueError):
+            runner['load_retry'](retry_path)
+
+        # 5. Handoff-kind locked thread falls back to PROMPT when HANDOFF.md is unchanged.
+        target = self.project / 'HANDOFF.md'
+        target.write_text('目标 已完成 验证 下一步 约束', encoding='utf-8')
+        os.utime(target, (self.now - 5, self.now - 5))
+        cur_handoff = runner['handoff'](target)
+        self.write_jsonl(locked_file, [
+            self.make_record(self.now, 'session_meta', cwd=str(self.project), source='exec',
+                             model_provider='magpie', id=self.thread_id),
+            self.make_record(self.now, 'event_msg', type='task_started', turn_id='h1'),
+            self.make_record(self.now, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='h1'),
+            self.make_record(self.now, 'response_item', type='message', role='user', content=runner['PROMPT']),
+            self.make_record(self.now + 1, 'event_msg', type='task_complete', turn_id='h1', error={
+                'message': 'exceeded retry limit, last status: 429 Too Many Requests',
+                'codex_error_info': {'response_too_many_failed_attempts': {'http_status_code': 429}},
+            }),
+        ], mtime=self.now + 1)
+        h_child = runner['Session'](locked_file, self.project)
+        h_child.read()
+        h_retry = dict(saved, kind='handoff', digest=cur_handoff[1], handoff_mtime=cur_handoff[0],
+                       thread_state=runner['thread_snapshot'](locked_file, h_child), thread_calls=0,
+                       source_session_id='src-handoff', source_relpath=None, source_state=None,
+                       guard_since=self.now - 5)
+        action, fb_prompt, fb_retry, _ = runner['prepare_locked_thread_fallback'](
+            h_retry, self.root / 'sessions', self.project, target, {cur_handoff[1]: 'starting'},
+            False, lambda _: False)
+        self.assertEqual(action, 'fallback')
+        self.assertIsNone(fb_prompt)
+        self.assertEqual([e['id'] for e in fb_retry['abandoned_threads']], [self.thread_id])
+
+    def test_thread_locked_detection_survives_long_stderr_einval_and_partial_rollout(self):
+        # 1. Early thread-store conflict on stderr followed by >10KB warnings and Windows EINVAL on stdin still raises ThreadLocked.
+        long_warnings = ('2026-12-30T13:36:39Z WARN codex_core_plugins::startup_sync: ' + 'w' * 200 + '\n') * 60
+        stderr_payload = (
+            f'2026-12-30T13:36:38Z ERROR codex_core::session: Failed to create session: '
+            f'thread-store conflict: thread {self.thread_id} already has an active writer\n'
+            + long_warnings
+        )
+        with patch('subprocess.Popen') as spawn:
+            proc = spawn.return_value.__enter__.return_value
+            proc.stdin = Mock()
+            proc.stdin.__enter__ = Mock(return_value=proc.stdin)
+            proc.stdin.__exit__ = Mock(return_value=False)
+            proc.stdin.write.side_effect = OSError(errno.EINVAL, 'Invalid argument')
+            proc.stdout = [
+                json.dumps({'type': 'item.completed', 'item': {'id': 'item_0', 'type': 'error', 'severity': 'warning', 'message': 'fallback metadata'}}),
+            ]
+            proc.stderr = io.StringIO(stderr_payload)
+            proc.wait.return_value = 1
+            with self.assertRaises(runner['ThreadLocked']) as raised:
+                runner['launch']('mock', self.project, 'magpie', 'pirten/demo', 'high', managed=True,
+                                 resume_thread=self.thread_id)
+            self.assertEqual(raised.exception.thread_id, self.thread_id)
+            self.assertFalse(raised.exception.opened)
+
+        # 2. Once a turn has started, lock-like text in stderr must stay LaunchUncertain rather than replaying.
+        with patch('subprocess.Popen') as spawn:
+            proc = spawn.return_value.__enter__.return_value
+            proc.stdin = Mock()
+            proc.stdin.__enter__ = Mock(return_value=proc.stdin)
+            proc.stdin.__exit__ = Mock(return_value=False)
+            proc.stdout = [
+                json.dumps({'type': 'thread.started', 'thread_id': self.thread_id}),
+                json.dumps({'type': 'turn.started'}),
+            ]
+            proc.stderr = io.StringIO(f'ERROR subagent: thread {self.thread_id_2} already has an active writer\n')
+            proc.wait.return_value = 1
+            with self.assertRaises(runner['LaunchUncertain']):
+                runner['launch']('mock', self.project, 'magpie', 'pirten/demo', 'high', managed=True,
+                                 resume_thread=self.thread_id)
+
+        # 3. should_show_thread rejects non-dict items and warning/user items, accepts progress items.
+        self.assertFalse(runner['should_show_thread']({'type': 'item.started', 'item': None}))
+        self.assertFalse(runner['should_show_thread']({'type': 'item.completed', 'item': {'type': 'user_message'}}))
+        self.assertTrue(runner['should_show_thread']({'type': 'item.started', 'item': {'type': 'command_execution'}}))
+
+        # 4. Mid-flush locked thread defers; mismatched-project rollout cancels immediately.
+        locked_file = self.child_path(self.thread_id)
+        base_records = [
+            self.make_record(self.now, 'session_meta', cwd=str(self.project), source='exec',
+                             model_provider='magpie', id=self.thread_id),
+            self.make_record(self.now, 'event_msg', type='task_started', turn_id='t1'),
+            self.make_record(self.now, 'turn_context', model='pirten/demo', cwd=str(self.project), turn_id='t1'),
+            self.make_record(self.now, 'response_item', type='message', role='user', content='继续验证'),
+            self.make_record(self.now + 1, 'event_msg', type='task_complete', turn_id='t1', error={
+                'message': 'exceeded retry limit, last status: 429 Too Many Requests',
+                'codex_error_info': {'response_too_many_failed_attempts': {'http_status_code': 429}},
+            }),
+        ]
+        self.write_jsonl(locked_file, base_records, mtime=self.now + 1)
+        child = runner['Session'](locked_file, self.project)
+        child.read()
+        snap = runner['thread_snapshot'](locked_file, child)
+        rel = runner['safe_relpath'](self.root / 'sessions', locked_file)
+        retry_entry = {
+            'version': 1, 'digest': 'a' * 64, 'kind': 'limit', 'provider': 'magpie', 'model': 'pirten/demo',
+            'effort': 'high', 'thread_id': self.thread_id, 'thread_relpath': rel, 'thread_state': snap,
+            'thread_calls': 0, 'source_session_id': 'src-1', 'source_relpath': None, 'source_state': None,
+            'handoff_mtime': None, 'guard_since': self.now - 10, 'attempts': 1, 'first_failed_at': self.now,
+            'next_retry_at': self.now + 15, 'opened': False,
+        }
+        with locked_file.open('ab') as handle:
+            handle.write(b'{"type":"event_msg","payload":{"type":"thread_settings_applied"')
+        action, _, _, _ = runner['prepare_locked_thread_fallback'](
+            retry_entry, self.root / 'sessions', self.project, self.project / 'HANDOFF.md',
+            {'a' * 64: 'starting'}, False, lambda _: False)
+        self.assertEqual(action, 'defer')
+
+        self.write_jsonl(locked_file, [
+            self.make_record(self.now, 'session_meta', cwd='/other/project', source='exec',
+                             model_provider='magpie', id=self.thread_id),
+        ], mtime=self.now + 2)
+        action, _, status, _ = runner['prepare_locked_thread_fallback'](
+            retry_entry, self.root / 'sessions', self.project, self.project / 'HANDOFF.md',
+            {'a' * 64: 'starting'}, False, lambda _: False)
+        self.assertEqual((action, status), ('cancel', 'uncertain'))

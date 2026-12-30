@@ -594,7 +594,7 @@ git push -u origin main</code></pre>
         <p>携带 <code>type: "compaction"</code> 的 Pirten Responses 请求及 <code>/compact</code> 会始终原样透传，避免破坏服务端 vault 引用（Issue #6）。</p>
 
         <h3>Q7：Pirten 的 429 为什么还可能被计入未通过？</h3>
-        <p>按管理员最新回复，免费站无需绑卡且不按固定金额扣额度；额度提示或 <code>429</code> 通常是短期并发/限流或当日额度限制。自 <code>v1.5.3</code> 起，自动续跑遇到 HTTP 429 时会按递增退避（15 秒至 15 分钟，最长 26 小时窗口）并优先用 <code>codex exec resume</code> 复用原续接会话重试，避免重复新建空会话；检测到已有新会话、人工接手或认证/非瞬态错误时立即停止。若持续每次立即 429，请查看 <code>/usage</code> 并贴报错截图供 Pirten 排查。</p>
+        <p>按管理员最新回复，免费站无需绑卡且不按固定金额扣额度；额度提示或 <code>429</code> 通常是短期并发/限流或当日额度限制。自 <code>v1.5.3</code> 起，自动续跑遇到 HTTP 429 时会按递增退避（15 秒至 15 分钟，最长 26 小时窗口）并优先用 <code>codex exec resume</code> 复用原续接会话重试，桌面全自动模式会延后至实际进展后再打开窗口，避免被桌面端提前加锁；若原续接会话已被桌面端占用且确认无人工改动，会自动切换到新的无锁会话继续重试。检测到已有新会话、人工接手或认证/非瞬态错误时立即停止。若持续每次立即 429，请查看 <code>/usage</code> 并贴报错截图供 Pirten 排查。</p>
         <h3>Q8：Pirten 提示 max_output_tokens 怎么办？</h3>
         <p>在「Pirten 合规保护」中检查 Responses 最大输出开关。默认开启，普通 Responses 请求会覆盖客户端上限为 65,535 tokens，关闭则保留客户端原值。含 compaction 标记的请求与 <code>/compact</code> 仍原样透传。实际输出受上游限制，长任务可分段继续。</p>
       </section>
