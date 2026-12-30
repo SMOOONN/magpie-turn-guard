@@ -156,3 +156,61 @@ test('health thresholds use the most urgent signal', () => {
     assert.equal(level(0, 0, turns), expected)
   }
 })
+
+test('health panel maps 429 retry and retry-exhausted result codes', () => {
+  const fields = {}
+  for (const id of ['health-local', 'health-heading', 'health-time', 'health-turns', 'health-tokens',
+    'health-calls', 'health-pending', 'health-advice', 'health-listener', 'health-result', 'health-resume',
+    'turn-meter', 'token-meter', 'pirten-auto', 'enabled-toggle', 'pirten-guard-toggle']) {
+    fields[id] = { dataset: {}, checked: true, closest: () => ({ dataset: {} }) }
+  }
+  const values = {
+    '--guard-heartbeat': String(Date.now()), '--guard-ready': '1', '--guard-total': '1',
+    '--guard-lastLine': '1', '--guard-resultTime': String(Date.now()), '--guard-result': '14',
+  }
+  const document = { documentElement: {}, getElementById: id => fields[id] }
+  const getComputedStyle = () => ({ getPropertyValue: key => values[key] || '' })
+  const source = readFileSync(new URL('./page/app.js', import.meta.url), 'utf8')
+  const render = runInNewContext(source.replace(/\ninit\(\)\s*$/, '\nrenderHealth'), { document, getComputedStyle })
+  render()
+  assert.match(fields['health-result'].textContent, /429 限流，正在退避自动重试/)
+  assert.equal(fields['health-resume'].dataset.review, 'true')
+  values['--guard-result'] = '15'
+  render()
+  assert.match(fields['health-result'].textContent, /持续 429 限流超限/)
+})
+
+test('server publishes 429 retry and retrying-resume states into listener.css', async t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'server-429-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const project = join(dir, 'proj')
+  mkdirSync(join(project, '.git'), { recursive: true })
+  mkdirSync(join(dir, 'page'))
+  copyFileSync(new URL('server.js', import.meta.url), join(dir, 'server.js'))
+  copyFileSync(new URL('snapshot.js', import.meta.url), join(dir, 'snapshot.js'))
+  copyFileSync(new URL('package.json', import.meta.url), join(dir, 'package.json'))
+  writeFileSync(join(dir, 'pirten-auto.py'), [
+    'import sys, time',
+    'print("已开始监听 Pirten 交接。", flush=True)',
+    'print("PIRTEN_RESULT 14", flush=True)',
+    'time.sleep(0.15)',
+    'print("触发限流后正在重试续接，继续使用原 Codex CLI 会话。", flush=True)',
+    'time.sleep(0.15)',
+    'print("PIRTEN_RESULT 15", flush=True)',
+    'sys.stdin.read()',
+  ].join('\n'), 'utf8')
+  const logs = []
+  t.mock.method(console, 'log', (...args) => logs.push(args.join(' ')))
+  t.mock.method(console, 'error', (...args) => logs.push(args.join(' ')))
+  const { default: isolatedGuard } = await import(pathToFileURL(join(dir, 'server.js')).href)
+  try {
+    await isolatedGuard({}, { pirtenAutoEnabled: true, providers: ['pirten'], pirtenAutoProject: project })
+    await waitUntil(() => logs.some(l => l.includes('持续 429 限流未恢复')), 'expected 429 status logs', logs)
+    const css = readFileSync(join(dir, 'page', 'listener.css'), 'utf8')
+    assert.match(css, /--guard-result:15;/)
+    assert.ok(logs.some(l => l.includes('触发 429 限流，正在退避自动重试')), logs.join('\n'))
+    assert.ok(logs.some(l => l.includes('正在重试续接')), logs.join('\n'))
+  } finally {
+    await isolatedGuard({}, {})
+  }
+})

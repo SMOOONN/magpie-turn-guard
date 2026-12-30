@@ -317,6 +317,11 @@ test('structured errors produce one safe hint and never replay or rewrite output
   onProvider({ input: history(2) }, context)
   onResponse({ error: { code: 'context_length_exceeded' } }, context)
   assert.match(logs[1], /HANDOFF/)
+  onProvider({ input: history(2) }, context)
+  context.status = 429
+  onResponse({ error: { message: '429 Too Many Requests private-secret' } }, context)
+  assert.match(logs[2], /429/)
+  assert.doesNotMatch(logs[2], /private-secret/)
 })
 
 test('bounded digest retains early goal, latest correction, evidence and closing marker', () => {

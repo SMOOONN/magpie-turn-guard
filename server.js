@@ -33,9 +33,13 @@ function watcherMessage(entry, line) {
     listenerStatus()
     return
   }
-  if (/^PIRTEN_RESULT (9|1[0-3])$/.test(line)) {
+  if (/^PIRTEN_RESULT (9|1[0-5])$/.test(line)) {
     const code = Number(line.split(' ')[1])
-    console.log(entry.label, 'Pirten 已达调用上限', code === 9 ? '正在应急续接' : '请在会话健康面板核对原因')
+    const notice = code === 9 ? 'Pirten 已达调用上限，正在应急续接'
+      : code === 14 ? 'Pirten 触发 429 限流，正在退避自动重试'
+      : code === 15 ? 'Pirten 持续 429 限流未恢复，已停止自动重试'
+      : 'Pirten 已达调用上限，请在会话健康面板核对原因'
+    console.log(entry.label, notice)
     listenerStatus(code, entry)
     return
   }
@@ -46,7 +50,7 @@ function watcherMessage(entry, line) {
   else if (line.includes('启动失败')) listenerStatus(3, entry)
   else if (line.includes('待核对')) listenerStatus(4, entry)
   else if (line.includes('交接记录损坏')) listenerStatus(5, entry)
-  else if (line.includes('正在创建新的')) listenerStatus(6, entry)
+  else if (line.includes('正在创建新的') || line.includes('正在重试续接')) listenerStatus(6, entry)
   else if (line.includes('未匹配到有效')) listenerStatus(7, entry)
   else if (line.includes('已开始监听')) listenerStatus()
 }

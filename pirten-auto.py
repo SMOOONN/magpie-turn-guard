@@ -2,6 +2,7 @@ import argparse
 import errno
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,11 @@ else:
 
 
 PROMPT = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
+RETRY_PROMPT = "上一次请求触发 HTTP 429 限流中断。请按本会话初始任务要求，先核对当前 Git 状态与已有结果，禁止重放已执行的工具、提交、发布或付款，仅继续未完成且已授权的步骤。"
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+VALID_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+BACKOFF_SECONDS = (15, 30, 60, 120, 300, 600, 900)
+MAX_RETRY_WINDOW = 26 * 3600
 
 
 def use_utf8_stdio():
@@ -53,6 +59,21 @@ def same_project(cwd, project):
 
 # The watcher reads new records only. Keep counters separate from gateway estimates.
 LIMIT = re.compile(r"(?:本|当前)?会话累计调用(?:次数)?已(?:达到?|超过)\s*100\s*次(?:上限|限制)|(?:本|当前)会话已达\s*100\s*轮(?:上限|限制)")
+RATE_LIMIT = re.compile(
+    r"(?:last status|unexpected status|http(?: status)?|status)\s*[:=]?\s*429\b"
+    r"|\b429\s+too\s+many\s+requests\b"
+    r"|\btoo_many_requests\b"
+    r"|\brate[\s_-]+limit(?:_error|[\s_-]+exceeded)\b"
+    r"|concurrency\s+limit\s+exceeded"
+    r"|你今日的免费额度已用完",
+    re.I,
+)
+NON_TRANSIENT_ERROR = re.compile(
+    r"(?:last status|unexpected status|http(?: status)?|status)\s*[:=]?\s*(?:400|401|403|404)\b"
+    r"|\b(?:401\s+unauthorized|403\s+forbidden|authentication_error|permission_error|billing_error|invalid_request_error)\b"
+    r"|发现需核实授权",
+    re.I,
+)
 PRIVATE = re.compile(r"[\x00-\x08\x0e-\x1f]|\x60\x60\x60|://|@|[/\\](?:Users|home|var|private|tmp)[/\\]|"
                      r"[a-z0-9_=-]{24,}|\d{7,}|密码|口令|密钥|凭据|私钥|保密|身份[证證]|手机号|"
                      r"authorization|bearer|cookie|token|passw|secret|api[ _-]?key|pirten_ref|-----BEGIN", re.I)
@@ -62,12 +83,93 @@ TOOL_PAIRS = {name + "_call": name + "_call_output" for name in
 TOOL_PAIRS["tool_search_call"] = "tool_search_output"
 
 
+def valid_thread_id(thread_id):
+    return isinstance(thread_id, str) and bool(UUID_RE.fullmatch(thread_id))
+
+
+def retry_delay(attempts):
+    index = min(max(attempts - 1, 0), len(BACKOFF_SECONDS) - 1)
+    return BACKOFF_SECONDS[index]
+
+
+def error_candidates(error):
+    if not isinstance(error, dict):
+        return []
+    items = [error]
+    message = error.get("message")
+    if isinstance(message, str) and message.lstrip().startswith("{"):
+        try:
+            parsed = json.loads(message)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            inner = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+            items.append(inner)
+    return items
+
+
 def limit_error(error):
+    for candidate in error_candidates(error):
+        message = candidate.get("message")
+        if isinstance(message, str) and LIMIT.search(message) and (
+                "Pirten" in message or "invalid_request_error" in message
+                or candidate.get("code") == "invalid_request_error"
+                or candidate.get("type") == "invalid_request_error"):
+            return True
+    return False
+
+
+def error_http_status(error):
+    if not isinstance(error, dict):
+        return None
+    for field in ("http_status_code", "status"):
+        value = error.get(field)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    info = error.get("codex_error_info")
+    if isinstance(info, dict):
+        for details in info.values():
+            if isinstance(details, dict):
+                value = details.get("http_status_code")
+                if isinstance(value, int) and not isinstance(value, bool):
+                    return value
+    return None
+
+
+def non_transient_error(error):
     if not isinstance(error, dict):
         return False
-    message = error.get("message")
-    return isinstance(message, str) and bool(LIMIT.search(message)) and (
-        "Pirten" in message or "invalid_request_error" in message or error.get("code") == "invalid_request_error")
+    status = error_http_status(error)
+    if status in (400, 401, 403, 404):
+        return True
+    for candidate in error_candidates(error):
+        if candidate.get("code") in ("invalid_request_error", "authentication_error", "permission_error", "billing_error"):
+            return True
+        if candidate.get("type") in ("invalid_request_error", "authentication_error", "permission_error", "billing_error"):
+            return True
+        message = candidate.get("message")
+        if isinstance(message, str) and NON_TRANSIENT_ERROR.search(message):
+            return True
+    return False
+
+
+def rate_limit_error(error):
+    if not isinstance(error, dict) or limit_error(error):
+        return False
+    status = error_http_status(error)
+    if status is not None:
+        return status == 429
+    if non_transient_error(error):
+        return False
+    for candidate in error_candidates(error):
+        if candidate.get("code") in ("rate_limit_exceeded", "too_many_requests") or candidate.get("type") == "rate_limit_error":
+            return True
+        if candidate.get("codex_error_info") in ("rate_limit_exceeded", "usage_limit_exceeded"):
+            return True
+        message = candidate.get("message")
+        if isinstance(message, str) and RATE_LIMIT.search(message):
+            return True
+    return False
 
 
 class Session:
@@ -75,15 +177,21 @@ class Session:
         self.path = path
         self.project = project
         self.offset = 0
+        self.mtime = 0
         self.identity = None
         self.provider = None
+        self.source = None
         self.turn = self.model = self.effort = None
         self.started = self.finished = self.observed = 0
         self.calls = self.tokens = self.level = 0
+        self.turns = self.user_messages = 0
         self.pending = {}
         self.requests = []
-        self.inherited = self.from_handoff = False
-        self.unsafe = self.mixed = self.limited = self.confirmed = False
+        self.request_count = 0
+        self.inherited = self.from_handoff = self.retried = False
+        self.inherited_prompt = None
+        self.unsafe = self.mixed = self.limited = self.confirmed = self.rate_limited = False
+        self.failed = self.stopped = self.limit_event = self.rate_limit_event = False
         self.active = False
         self.complete = False
         self.session_id = ''
@@ -107,6 +215,7 @@ class Session:
                 self.session_id = meta.get('id') or self.path.name
                 if meta.get('source') in ('cli', 'vscode', 'exec', 'appServer') and not meta.get('forked_from_id'):
                     self.provider = meta.get('model_provider')
+                    self.source = meta.get('source')
                 self.offset = stream.tell()
             for line in stream:
                 if not line.endswith(b'\n'):
@@ -123,18 +232,19 @@ class Session:
         if category == 'event_msg' and kind == 'task_started':
             self.turn = data.get('turn_id')
             self.started = timestamp(record)
+            self.turns += 1
             self.active = bool(self.turn)
             self.finished = 0
             self.model = self.effort = None
-            self.limited = self.confirmed = False
-            self.failed = self.stopped = False
-            self.limit_event = False
+            self.limited = self.confirmed = self.rate_limited = False
+            self.failed = self.stopped = self.retried = False
+            self.limit_event = self.rate_limit_event = False
             self.unsafe = self.unsafe or bool(self.pending)
             self.request_count = len(self.requests)
             return
         if not self.active:
             if category == 'event_msg' and kind == 'turn_aborted':
-                self.limited = self.confirmed = False
+                self.limited = self.confirmed = self.rate_limited = False
             return
         if category == 'turn_context':
             if self.turn != data.get('turn_id'):
@@ -145,7 +255,7 @@ class Session:
                 self.model = None
                 return
             self.model = data['model']
-            if data.get('effort') in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'):
+            if data.get('effort') in VALID_EFFORTS:
                 self.effort = data['effort']
         elif category == 'response_item':
             if kind == 'message' and data.get('role') == 'user' and self.provider in ('pirten', 'magpie'):
@@ -168,9 +278,13 @@ class Session:
             elif kind == 'turn_aborted':
                 self.active = False
                 self.limited = False
+                self.rate_limited = False
             elif kind == 'error':
-                if limit_error(data.get('error')) or limit_error(data):
+                err = data.get('error') if isinstance(data.get('error'), dict) else data
+                if limit_error(err) or limit_error(data):
                     self.limit_event = True
+                elif rate_limit_error(err):
+                    self.rate_limit_event = True
                 else:
                     self.failed = True
             elif kind == 'task_complete' and self.turn == data.get('turn_id'):
@@ -179,6 +293,9 @@ class Session:
                 message = data.get('last_agent_message') or ''
                 self.limited = bool(self.model and (limit_error(data.get('error')) or
                                     (self.limit_event and not data.get('error') and not message)))
+                self.rate_limited = bool(self.model and not self.limited and (
+                                    rate_limit_error(data.get('error')) or
+                                    (self.rate_limit_event and not data.get('error') and not message)))
                 self.confirmed = bool(self.model and not data.get('error') and not self.failed and
                                       all(word in message for word in ('HANDOFF.md', '新开', '交接点', '继续执行')))
 
@@ -192,6 +309,11 @@ class Session:
         if parts and all(p.startswith(('# AGENTS.md instructions', '<environment_context>', '<current_time_reminder>')) for p in parts):
             return
         text = ' '.join(parts).strip()
+        self.user_messages += 1
+        if self.provider and len(parts) == len(content) == 1 and text == RETRY_PROMPT and (
+                self.inherited or self.from_handoff or self.requests):
+            self.retried = True
+            return
         if self.provider and not self.requests and len(parts) == len(content) == 1:
             if text == PROMPT:
                 self.from_handoff = True
@@ -205,6 +327,7 @@ class Session:
                 if (isinstance(tasks, list) and 0 < len(tasks) <= 32 and all(isinstance(t, str) for t in tasks)
                         and text == recovery_prompt(int(match[1]), tasks)):
                     self.inherited = True
+                    self.inherited_prompt = text
                     for task in tasks:
                         self.add_request(task)
                     return
@@ -216,7 +339,8 @@ class Session:
     def add_request(self, text):
         # Never trim away a qualification, include tool text or relay a mixed-media request.
         if (not text or len(text) > 400 or PRIVATE.search(text)
-                or text.startswith(('<', '#', '原会话因 Pirten', '请先阅读项目根目录的 HANDOFF.md'))):
+                or text.startswith(('<', '#', '原会话因 Pirten', '请先阅读项目根目录的 HANDOFF.md',
+                                    '上一次请求触发 HTTP 429'))):
             self.unsafe = True
             return
         if STOP_REQUEST.search(text):
@@ -239,7 +363,8 @@ class Session:
         if self.from_handoff and not self.requests and current and current[0] <= self.started:
             if history and history.get(current[1]) in ('completed', 'uncertain', 'starting'):
                 return 9, PROMPT
-        if (not self.requests or len(self.requests) == self.request_count or sum(map(len, self.requests)) > 900):
+        if (not self.requests or (len(self.requests) == self.request_count and not self.retried)
+                or sum(map(len, self.requests)) > 900):
             return 11, None
         return 9, recovery_prompt(self.calls, self.requests)
 
@@ -336,7 +461,7 @@ def open_desktop(project, model):
 
 
 def show_thread(thread_id):
-    if not isinstance(thread_id, str) or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", thread_id):
+    if not valid_thread_id(thread_id):
         print("会话 ID 无效，未打开桌面。请勿重复发送。", flush=True)
         return
     try:
@@ -355,28 +480,59 @@ class LaunchFailed(OSError):
     """Popen failed before the CLI could accept a task."""
 
 
-def launch(binary, project, provider, model, effort=None, managed=False, show=False, recovery=None):
+class RateLimit(Exception):
+    """CLI ended with HTTP 429 rate limiting and may be retried after backoff."""
+
+    def __init__(self, thread_id=None, opened=False):
+        super().__init__("rate_limit")
+        self.thread_id = thread_id
+        self.opened = opened
+
+
+class LaunchUncertain(SystemExit):
+    """CLI ended abnormally without a confirmed recoverable signal on stdout."""
+
+    def __init__(self, message, thread_id=None, opened=False, non_transient=False):
+        super().__init__(message)
+        self.thread_id = thread_id
+        self.opened = opened
+        self.non_transient = non_transient
+
+
+def launch(binary, project, provider, model, effort=None, managed=False, show=False, recovery=None,
+           resume_thread=None):
+    if resume_thread is not None and not valid_thread_id(resume_thread):
+        raise ValueError("invalid thread_id")
     command = [binary, "exec", "--cd", str(project), "--sandbox", "workspace-write",
                "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
                "--model", model, "--json"]
     if effort:
         command.extend(["--effort", effort])
-    command.append('-' if recovery else PROMPT)
-    print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
+    if resume_thread:
+        stdin_text = recovery or RETRY_PROMPT
+        command.extend(["resume", resume_thread, "-"])
+        print("触发限流后正在重试续接，继续使用原 Codex CLI 会话。", flush=True)
+    else:
+        stdin_text = recovery
+        command.append("-" if stdin_text else PROMPT)
+        print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
     try:
-        child = subprocess.Popen(command, stdin=subprocess.PIPE if recovery else subprocess.DEVNULL,
+        child = subprocess.Popen(command, stdin=subprocess.PIPE if stdin_text else subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, text=True,
                                  encoding="utf-8", errors="replace",
                                  stderr=subprocess.DEVNULL if managed else None)
     except OSError as exc:
         raise LaunchFailed("Codex 进程未能启动。") from exc
     with child as process:
-        if recovery:
+        if stdin_text:
             with process.stdin:
-                process.stdin.write(recovery + "\n")
+                process.stdin.write(stdin_text + "\n")
         completed = False
         limited = False
-        thread_id = None
+        last_error = None
+        turn_failed_error = None
+        thread_id = resume_thread
+        opened = False
         for line in process.stdout:
             try:
                 event = json.loads(line)
@@ -387,20 +543,31 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                 print("新会话", thread_id, flush=True)
             elif show and thread_id and event.get("type") in ("turn.started", "item.started", "item.completed", "turn.completed"):
                 show = False
+                opened = True
                 show_thread(thread_id)
             elif event.get("type") == "item.completed":
                 item = event.get("item", {})
                 if not managed and item.get("type") == "agent_message":
                     print(item.get("text", ""), flush=True)
-            if event.get("type") in ("turn.failed", "error"):
-                limited = limited or limit_error(event.get("error")) or limit_error(event)
+            if event.get("type") == "turn.failed":
+                err = event.get("error") if isinstance(event.get("error"), dict) else event
+                turn_failed_error = err
+                limited = limited or limit_error(err) or limit_error(event)
+            elif event.get("type") == "error":
+                err = event.get("error") if isinstance(event.get("error"), dict) else event
+                last_error = err
+                limited = limited or limit_error(err) or limit_error(event)
             if event.get("type") == "turn.completed":
                 completed = True
         code = process.wait()
+        final_error = turn_failed_error if turn_failed_error is not None else last_error
         if limited and not completed:
             raise SessionLimit()
+        if not completed and rate_limit_error(final_error):
+            raise RateLimit(thread_id, opened)
         if code or not completed:
-            raise SystemExit("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。")
+            raise LaunchUncertain("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。",
+                                  thread_id=thread_id, opened=opened, non_transient=non_transient_error(final_error))
 
 
 def watch_stdin():
@@ -453,9 +620,23 @@ def load_history(path, lock):
         raise ValueError("invalid state")
     for digest, status in history.items():
         if not re.fullmatch(r"[a-f0-9]{64}", digest) or status not in (
-                "starting", "failed", "uncertain", "completed", "draft"):
+                "starting", "failed", "uncertain", "completed", "draft", "retrying"):
             raise ValueError("invalid state entry")
     return history
+
+
+def write_json_atomic(path, payload):
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as stream:
+            temp = Path(stream.name)
+            json.dump(payload, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def record_status(path, history, digest, status):
@@ -464,63 +645,542 @@ def record_status(path, history, digest, status):
     updated[digest] = status
     if len(updated) > 128:
         del updated[next(iter(updated))]
-    temp = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as stream:
-            temp = Path(stream.name)
-            json.dump(updated, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp, path)
-    finally:
-        if temp is not None:
-            temp.unlink(missing_ok=True)
+    write_json_atomic(path, updated)
     history.clear()
     history.update(updated)
 
 
-def resume_once(path, history, current, project, binary, candidate, managed, desktop, show, disconnected,
-                recovery=None, session=None):
-    digest = current[1]
-    if history.get(digest) not in (None, "failed"):
+def safe_relpath(sessions_root, path):
+    if sessions_root is None or path is None:
+        return None
+    try:
+        resolved_root = sessions_root.resolve()
+        resolved_path = path.resolve()
+        if path.is_symlink() or not path.is_file() or not resolved_path.is_relative_to(resolved_root):
+            return None
+        return resolved_path.relative_to(resolved_root).as_posix()
+    except OSError:
+        return None
+
+
+def resolve_relpath(sessions_root, relpath):
+    if sessions_root is None or not isinstance(relpath, str) or not relpath:
+        return None
+    if relpath.startswith("/") or "\\" in relpath or ".." in Path(relpath).parts:
+        return None
+    candidate = sessions_root / Path(relpath)
+    try:
+        resolved_root = sessions_root.resolve()
+        resolved_candidate = candidate.resolve()
+        if candidate.is_symlink() or not candidate.is_file() or not resolved_candidate.is_relative_to(resolved_root):
+            return None
+        return candidate
+    except OSError:
+        return None
+
+
+def file_fingerprint(path):
+    if path is None:
+        return None
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        stat = path.stat()
+        return [stat.st_ino, stat.st_size, stat.st_mtime_ns]
+    except OSError:
+        return None
+
+
+def thread_snapshot(path, child):
+    stat_info = file_fingerprint(path)
+    if stat_info is None or child is None:
+        return None
+    return {
+        "ino": stat_info[0],
+        "size": stat_info[1],
+        "turns": child.turns,
+        "turn": child.turn or "",
+        "calls": child.calls,
+        "users": child.user_messages,
+        "finished": child.finished,
+        "limited": bool(child.limited),
+        "rate_limited": bool(child.rate_limited),
+    }
+
+
+def valid_thread_snapshot(value):
+    if not isinstance(value, dict):
+        return False
+    return (
+        isinstance(value.get("ino"), int) and not isinstance(value.get("ino"), bool) and value["ino"] >= 0
+        and isinstance(value.get("size"), int) and not isinstance(value.get("size"), bool) and value["size"] >= 0
+        and isinstance(value.get("turns"), int) and not isinstance(value.get("turns"), bool) and value["turns"] >= 0
+        and isinstance(value.get("turn"), str) and len(value["turn"]) <= 256
+        and isinstance(value.get("calls"), int) and not isinstance(value.get("calls"), bool) and value["calls"] >= 0
+        and isinstance(value.get("users"), int) and not isinstance(value.get("users"), bool) and value["users"] >= 0
+        and valid_number(value.get("finished"))
+        and isinstance(value.get("limited"), bool)
+        and isinstance(value.get("rate_limited"), bool)
+    )
+
+
+def thread_unchanged(path, child, saved, expect_limited=False):
+    current = thread_snapshot(path, child)
+    if current is None or saved is None:
+        return False
+    if current["ino"] != saved["ino"] or current["size"] < saved["size"]:
+        return False
+    if (not child.complete or child.active or child.pending or child.stopped
+            or child.unsafe or child.mixed or child.confirmed):
+        return False
+    if expect_limited:
+        if not current["limited"]:
+            return False
+    else:
+        if current["limited"]:
+            return False
+        if saved["rate_limited"] and not current["rate_limited"]:
+            return False
+    return (
+        current["turns"] == saved["turns"]
+        and current["turn"] == saved["turn"]
+        and current["calls"] == saved["calls"]
+        and current["users"] == saved["users"]
+        and abs(current["finished"] - saved["finished"]) < 1e-6
+    )
+
+
+def find_session_file(sessions_root, project, thread_id, relpath=None):
+    if relpath:
+        path = resolve_relpath(sessions_root, relpath)
+        if path is not None:
+            return path
+    if not valid_thread_id(thread_id) or sessions_root is None or not sessions_root.is_dir():
+        return None
+    matches = [path for path in sessions_root.glob(f"*/*/*/rollout-*-{thread_id}.jsonl")
+               if safe_relpath(sessions_root, path)]
+    if len(matches) == 1:
+        return matches[0]
+    for path in matches:
+        try:
+            session = Session(path, project)
+            session.read()
+            if session.session_id == thread_id:
+                return path
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return None
+
+
+def valid_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def valid_relpath_value(value):
+    return (isinstance(value, str) and bool(value) and len(value) <= 512
+            and not value.startswith("/") and "\\" not in value and ".." not in Path(value).parts)
+
+
+def load_retry(path):
+    if path.is_symlink():
+        raise ValueError("invalid retry state path")
+    if not path.exists():
+        return None
+    if path.stat().st_size > 16384:
+        raise ValueError("oversized retry state")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("version") != 1:
+        raise ValueError("invalid retry state")
+    digest = data.get("digest")
+    kind = data.get("kind")
+    provider = data.get("provider")
+    model = data.get("model")
+    effort = data.get("effort")
+    thread_id = data.get("thread_id")
+    thread_relpath = data.get("thread_relpath")
+    thread_state = data.get("thread_state")
+    thread_calls = data.get("thread_calls")
+    source_session_id = data.get("source_session_id")
+    source_relpath = data.get("source_relpath")
+    source_state = data.get("source_state")
+    handoff_mtime = data.get("handoff_mtime")
+    guard_since = data.get("guard_since")
+    attempts = data.get("attempts")
+    first_failed_at = data.get("first_failed_at")
+    next_retry_at = data.get("next_retry_at")
+    opened = data.get("opened")
+    if not (isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)):
+        raise ValueError("invalid retry digest")
+    if kind not in ("limit", "handoff") or not route(provider, model):
+        raise ValueError("invalid retry route")
+    if effort is not None and effort not in VALID_EFFORTS:
+        raise ValueError("invalid retry effort")
+    if thread_id is not None and not valid_thread_id(thread_id):
+        raise ValueError("invalid retry thread_id")
+    if thread_relpath is not None and not valid_relpath_value(thread_relpath):
+        raise ValueError("invalid retry thread_relpath")
+    if thread_state is not None and not valid_thread_snapshot(thread_state):
+        raise ValueError("invalid retry thread_state")
+    if not (isinstance(thread_calls, int) and not isinstance(thread_calls, bool) and thread_calls >= 0):
+        raise ValueError("invalid retry thread_calls")
+    if not isinstance(source_session_id, str) or len(source_session_id) > 256:
+        raise ValueError("invalid retry source_session_id")
+    if source_relpath is not None and not valid_relpath_value(source_relpath):
+        raise ValueError("invalid retry source_relpath")
+    if source_state is not None and not valid_thread_snapshot(source_state):
+        raise ValueError("invalid retry source_state")
+    if handoff_mtime is not None and not valid_number(handoff_mtime):
+        raise ValueError("invalid retry handoff_mtime")
+    if not (valid_number(guard_since) and valid_number(first_failed_at) and valid_number(next_retry_at)):
+        raise ValueError("invalid retry timestamps")
+    if not (isinstance(attempts, int) and not isinstance(attempts, bool) and 1 <= attempts <= 1000):
+        raise ValueError("invalid retry attempts")
+    if not isinstance(opened, bool):
+        raise ValueError("invalid retry opened flag")
+    return data
+
+
+def save_retry(path, data):
+    if path.is_symlink():
+        raise ValueError("invalid retry state path")
+    write_json_atomic(path, data)
+
+
+def clear_retry(path):
+    if path is None:
         return
+    if path.is_symlink():
+        raise ValueError("invalid retry state path")
+    path.unlink(missing_ok=True)
+
+
+def default_retry_path(state_path):
+    return state_path.with_name(state_path.stem + ".retry.json")
+
+
+def inspect_child_thread(sessions, project, thread_id, relpath=None):
+    if not valid_thread_id(thread_id) or sessions is None:
+        return None, None, None
+    thread_file = find_session_file(sessions, project, thread_id, relpath)
+    if thread_file is None:
+        return None, None, None
+    try:
+        child = Session(thread_file, project)
+        child.read()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return thread_file, None, None
+    return thread_file, child, file_fingerprint(thread_file)
+
+
+def schedule_rate_limit_retry(path, retry_path, history, current, project, candidate, managed,
+                              session, sessions, retry, kind, exc):
+    digest = current[1]
+    now = time.time()
+    thread_id = exc.thread_id if valid_thread_id(exc.thread_id) else (retry.get("thread_id") if retry else None)
+    thread_relpath = retry.get("thread_relpath") if retry else None
+    thread_state = None
+    prev_calls = retry["thread_calls"] if retry else 0
+    thread_calls = prev_calls
+    if thread_id and sessions is not None:
+        thread_file, child, _ = inspect_child_thread(sessions, project, thread_id, thread_relpath)
+        if thread_file is not None:
+            if (child is None or not child.complete or child.active or child.pending
+                    or child.stopped or child.unsafe or child.mixed):
+                record_status(path, history, digest, "uncertain")
+                print("交接结果待核对，请检查 Codex 会话，避免重复执行。", flush=True)
+                if not managed:
+                    raise SystemExit(1)
+                return None
+            thread_relpath = safe_relpath(sessions, thread_file)
+            thread_state = thread_snapshot(thread_file, child)
+            thread_calls = child.calls
+    if retry and thread_calls > prev_calls:
+        attempts = 1
+        first_failed_at = now
+    else:
+        attempts = (retry["attempts"] if retry else 0) + 1
+        first_failed_at = retry["first_failed_at"] if retry else now
+    delay = retry_delay(attempts)
+    next_retry_at = now + delay
+    if now - first_failed_at >= MAX_RETRY_WINDOW or next_retry_at - first_failed_at > MAX_RETRY_WINDOW:
+        record_status(path, history, digest, "uncertain")
+        print("PIRTEN_RESULT 15", flush=True)
+        print("持续触发 HTTP 429 限流已超过自动重试窗口，已停止自动重试，请稍后核对。", flush=True)
+        if not managed:
+            raise SystemExit(1)
+        return None
+    entry_kind = retry["kind"] if retry else (kind or ("limit" if session and session.limited else "handoff"))
+    next_retry = {
+        "version": 1,
+        "digest": digest,
+        "kind": entry_kind,
+        "provider": candidate[0],
+        "model": candidate[1],
+        "effort": candidate[2],
+        "thread_id": thread_id,
+        "thread_relpath": thread_relpath,
+        "thread_state": thread_state,
+        "thread_calls": thread_calls,
+        "source_session_id": retry["source_session_id"] if retry else (session.session_id if session else ""),
+        "source_relpath": retry["source_relpath"] if retry else (
+            safe_relpath(sessions, session.path) if session and sessions else None),
+        "source_state": retry["source_state"] if retry else (thread_snapshot(session.path, session) if session else None),
+        "handoff_mtime": retry["handoff_mtime"] if retry else (current[0] if entry_kind == "handoff" else None),
+        "guard_since": retry["guard_since"] if retry else (
+            session.started if (entry_kind == "limit" and session) else (
+                session.finished if session else current[0])),
+        "attempts": attempts,
+        "first_failed_at": first_failed_at,
+        "next_retry_at": next_retry_at,
+        "opened": bool((retry and retry.get("opened")) or exc.opened),
+    }
+    save_retry(retry_path, next_retry)
+    record_status(path, history, digest, "retrying")
+    print("PIRTEN_RESULT 14", flush=True)
+    mode_note = "复用原续接会话" if thread_id else "重新创建续接会话"
+    print(f"触发 HTTP 429 限流，将在 {delay} 秒后自动重试（第 {attempts} 次，{mode_note}）。", flush=True)
+    return next_retry
+
+
+def resume_once(path, history, current, project, binary, candidate, managed, desktop, show, disconnected,
+                recovery=None, session=None, sessions=None, retry_path=None, retry=None, kind=None):
+    digest = current[1]
+    if retry is None:
+        if history.get(digest) not in (None, "failed"):
+            return None
+    elif history.get(digest) not in ("retrying", "starting"):
+        return None
+    retry_file = retry_path or default_retry_path(path)
+    entry_kind = retry["kind"] if retry else (kind or ("limit" if recovery else "handoff"))
+    resume_thread = retry.get("thread_id") if retry else None
+    launch_show = show and not (retry and retry.get("opened"))
     for attempt in range(2):
+        if retry_file.exists():
+            clear_retry(retry_file)
         record_status(path, history, digest, "starting")
         try:
             if desktop:
                 open_desktop(project, candidate[1])
+            elif resume_thread:
+                launch(binary, project, *candidate, managed=managed, show=launch_show,
+                       recovery=RETRY_PROMPT, resume_thread=resume_thread)
             else:
                 launch(binary, project, *candidate, managed=managed, show=show, recovery=recovery)
         except SessionLimit:
             record_status(path, history, digest, "completed")
             print("续接会话到限，正在自动核对下一次交接。", flush=True)
-            return
+            return None
+        except RateLimit as exc:
+            return schedule_rate_limit_retry(path, retry_file, history, current, project, candidate, managed,
+                                             session, sessions, retry, entry_kind, exc)
         except LaunchFailed:
             record_status(path, history, digest, "failed")
             if attempt:
                 print("Codex 启动失败，请检查安装和权限后手动续接。", flush=True)
                 if not managed:
                     raise SystemExit(1)
-                return
+                return None
             print("Codex 进程未启动，2 秒后重试一次。", flush=True)
             if disconnected(2):
-                return
-            if session is not None:
-                if not unchanged(session):
-                    return
-            elif handoff(project / "HANDOFF.md") != current:
-                return
+                return None
+            if resume_thread:
+                if retry and retry.get("thread_state") is not None and sessions is not None:
+                    thread_file, child, _ = inspect_child_thread(
+                        sessions, project, resume_thread, retry.get("thread_relpath"))
+                    if thread_file is None or not thread_unchanged(thread_file, child, retry["thread_state"]):
+                        return None
+            else:
+                if session is not None and not unchanged(session):
+                    return None
+                if entry_kind == "handoff" and handoff(project / "HANDOFF.md") != current:
+                    return None
             continue
+        except LaunchUncertain as exc:
+            if not exc.non_transient and exc.thread_id and sessions is not None:
+                _, child, _ = inspect_child_thread(sessions, project, exc.thread_id,
+                                                   retry.get("thread_relpath") if retry else None)
+                saved_state = retry.get("thread_state") if retry else None
+                advanced = (saved_state is None or (
+                    child is not None and (child.turns > saved_state["turns"]
+                                           or child.finished > saved_state["finished"])))
+                if advanced and child is not None and child.complete and child.rate_limited:
+                    return schedule_rate_limit_retry(path, retry_file, history, current, project, candidate, managed,
+                                                     session, sessions, retry, entry_kind,
+                                                     RateLimit(exc.thread_id, exc.opened))
+            record_status(path, history, digest, "uncertain")
+            print("交接结果待核对，请检查 Codex 会话，避免重复执行。", flush=True)
+            if not managed:
+                raise SystemExit(1)
+            return None
         except (SystemExit, OSError, subprocess.SubprocessError):
             record_status(path, history, digest, "uncertain")
             print("交接结果待核对，请检查 Codex 会话，避免重复执行。", flush=True)
             if not managed:
                 raise SystemExit(1)
-            return
+            return None
         record_status(path, history, digest, "draft" if desktop else "completed")
         if managed and not desktop:
             print("续跑结束，继续等待新交接。", flush=True)
-        return
+        return None
+
+
+def check_pending_retry(retry, now, recent, sessions, project, target, current, history, desktop):
+    if not (project / ".git").exists() or project.resolve() != project:
+        return ("cancel", 11, "uncertain", "项目目录状态变化，已取消 429 自动重试。")
+    if desktop:
+        return ("cancel", 13, "uncertain", "已切换为草稿模式，已取消 429 自动重试。")
+    if now - retry["first_failed_at"] >= MAX_RETRY_WINDOW:
+        return ("cancel", 15, "uncertain", "持续触发 HTTP 429 限流已超过自动重试窗口，已停止自动重试，请稍后核对。")
+    excluded = {retry["source_session_id"], retry["thread_id"]} - {None, ""}
+    guard_since = retry["guard_since"]
+    if any(s.session_id not in excluded and (
+            s.started >= guard_since or s.finished >= guard_since
+            or (s.active and s.observed >= guard_since)) for s in recent):
+        return ("cancel", 12, "uncertain", "检测到项目已有更新会话，已取消 429 自动重试。")
+    if retry["kind"] == "handoff" and retry["thread_calls"] == 0:
+        if current != (retry["handoff_mtime"], retry["digest"]):
+            return ("cancel", 12, "failed", "HANDOFF.md 已更新，已取消旧的 429 自动重试。")
+    thread_id = retry["thread_id"]
+    thread_file = None
+    thread_child = None
+    if thread_id:
+        thread_file, thread_child, _ = inspect_child_thread(sessions, project, thread_id, retry["thread_relpath"])
+        if retry["thread_state"] is not None:
+            if thread_file is None:
+                return ("cancel", 12, "uncertain", "原续接会话文件已移除，已取消 429 自动重试。")
+            if thread_child is not None and not thread_child.complete:
+                return ("wait", None, None, None)
+            if not thread_unchanged(thread_file, thread_child, retry["thread_state"]):
+                return ("cancel", 12, "completed", "检测到原续接会话已有更新，已取消 429 自动重试。")
+        elif thread_file is not None:
+            if thread_child is not None and not thread_child.complete:
+                return ("wait", None, None, None)
+            if (thread_child is None or thread_child.active or thread_child.pending or thread_child.stopped
+                    or thread_child.unsafe or thread_child.mixed or thread_child.confirmed
+                    or thread_child.limited or not thread_child.rate_limited):
+                status = ("completed" if thread_child is not None and not thread_child.active and not thread_child.pending
+                          and not thread_child.stopped and not thread_child.unsafe and not thread_child.mixed
+                          and not thread_child.failed and not thread_child.limited else "uncertain")
+                return ("cancel", 12, status, "原续接会话状态已变化，已取消 429 自动重试。")
+    if now < retry["next_retry_at"]:
+        return ("wait", None, None, None)
+    if thread_id:
+        if thread_file is not None:
+            if (thread_child is None or not thread_child.complete or thread_child.active or thread_child.pending
+                    or thread_child.stopped or thread_child.unsafe or thread_child.mixed or thread_child.confirmed
+                    or thread_child.limited or not thread_child.rate_limited):
+                return ("cancel", 12, "uncertain", "原续接会话状态已变化，已取消 429 自动重试。")
+        return ("ready", RETRY_PROMPT, None, None)
+    if retry["kind"] == "handoff":
+        if current != (retry["handoff_mtime"], retry["digest"]):
+            return ("cancel", 12, "failed", "HANDOFF.md 已更新，已取消旧的 429 自动重试。")
+        return ("ready", None, None, None)
+    source_file = resolve_relpath(sessions, retry["source_relpath"])
+    if source_file is None:
+        return ("cancel", 12, "uncertain", "原会话记录已变化，已取消 429 自动重试。")
+    try:
+        source = Session(source_file, project)
+        source.read()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ("cancel", 11, "uncertain", "原会话记录无法读取，已取消 429 自动重试。")
+    if retry["source_state"] is not None and not thread_unchanged(source_file, source, retry["source_state"], expect_limited=True):
+        return ("cancel", 12, "uncertain", "原会话记录已变化，已取消 429 自动重试。")
+    status, prompt = source.recovery(current, history)
+    if not prompt or (prompt == PROMPT and current != handoff(target)):
+        return ("cancel", status or 11, "uncertain", "原会话不再满足自动续接条件，已取消 429 自动重试。")
+    return ("ready", prompt, source, None)
+
+
+def recover_legacy_rate_limit_retry(state_path, retry_path, history, sessions, project, target, now):
+    if (sessions is None or not sessions.is_dir() or not (project / ".git").exists()
+            or project.resolve() != project or not any(status == "uncertain" for status in history.values())):
+        return None
+    try:
+        current = handoff(target)
+    except (OSError, UnicodeError):
+        current = None
+    recent = changed_sessions(sessions, project, {}, now - MAX_RETRY_WINDOW - 3600)
+    matches = []
+    for child in recent:
+        if (not child.complete or child.active or child.pending or not child.rate_limited
+                or child.limited or child.confirmed or child.stopped or child.unsafe or child.mixed):
+            continue
+        if (child.source != "exec" or not (child.inherited or child.from_handoff)
+                or child.calls != 0 or child.turns != 1 or child.user_messages != 1):
+            continue
+        if not valid_thread_id(child.session_id) or not child.model or not route(child.provider, child.model):
+            continue
+        if child.finished <= 0 or now - child.finished >= MAX_RETRY_WINDOW:
+            continue
+        if child.inherited:
+            for source in recent:
+                if source is child or not source.complete or not source.limited or source.active or source.pending:
+                    continue
+                digest = recovery_id(source)
+                if history.get(digest) != "uncertain" or source.finished > child.started:
+                    continue
+                status, expected = source.recovery(current, history)
+                if status != 9 or not expected or expected != child.inherited_prompt:
+                    continue
+                if any(other is not source and other is not child and (
+                        other.started >= source.started or other.finished >= source.started
+                        or (other.active and other.observed >= source.started)) for other in recent):
+                    continue
+                matches.append((digest, "limit", source, child, source.started, None))
+        elif child.from_handoff:
+            if current and history.get(current[1]) == "uncertain" and current[0] <= child.started:
+                sources = [s for s in recent if s is not child and s.candidate(current[0]) is not None
+                           and s.finished <= child.started]
+                if len(sources) == 1:
+                    source = sources[0]
+                    if not any(other is not source and other is not child and (
+                            other.started >= source.finished or other.finished >= source.finished
+                            or (other.active and other.observed >= source.finished)) for other in recent):
+                        matches.append((current[1], "handoff", source, child, source.finished, current[0]))
+            for source in recent:
+                if source is child or not source.complete or not source.limited or source.active or source.pending:
+                    continue
+                digest = recovery_id(source)
+                if history.get(digest) != "uncertain" or source.finished > child.started:
+                    continue
+                if source.recovery(current, history) != (9, PROMPT):
+                    continue
+                if any(other is not source and other is not child and (
+                        other.started >= source.started or other.finished >= source.started
+                        or (other.active and other.observed >= source.started)) for other in recent):
+                    continue
+                matches.append((digest, "limit", source, child, source.started, None))
+    if len(matches) != 1:
+        return None
+    digest, kind, source, child, guard_since, handoff_mtime = matches[0]
+    delay = retry_delay(1)
+    next_retry_at = now + delay
+    if next_retry_at - child.finished > MAX_RETRY_WINDOW:
+        return None
+    recovered = {
+        "version": 1,
+        "digest": digest,
+        "kind": kind,
+        "provider": child.provider,
+        "model": child.model,
+        "effort": child.effort,
+        "thread_id": child.session_id,
+        "thread_relpath": safe_relpath(sessions, child.path),
+        "thread_state": thread_snapshot(child.path, child),
+        "thread_calls": 0,
+        "source_session_id": source.session_id,
+        "source_relpath": safe_relpath(sessions, source.path),
+        "source_state": thread_snapshot(source.path, source),
+        "handoff_mtime": handoff_mtime,
+        "guard_since": guard_since,
+        "attempts": 1,
+        "first_failed_at": child.finished,
+        "next_retry_at": next_retry_at,
+        "opened": True,
+    }
+    save_retry(retry_path, recovered)
+    record_status(state_path, history, digest, "retrying")
+    return recovered
 
 
 def watch(project, home, binary, managed=False, desktop=False, show=False):
@@ -542,13 +1202,23 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                 if disconnected(1):
                     return
         state_path = state / (key + ".json")
+        retry_path = state / (key + ".retry.json")
         try:
             history = load_history(state_path, lock)
+            pending_retry = load_retry(retry_path)
         except (ValueError, OSError):
             print("交接记录损坏或无法读取，请人工核对后恢复记录。", flush=True)
             raise SystemExit(1)
-        if any(status in ("starting", "uncertain") for status in history.values()):
-            print("存在结果待核对的交接，请在 Codex 检查历史会话。", flush=True)
+        if pending_retry is not None:
+            pending_digest = pending_retry["digest"]
+            if history.get(pending_digest) == "starting":
+                record_status(state_path, history, pending_digest, "retrying")
+            elif history.get(pending_digest) != "retrying":
+                clear_retry(retry_path)
+                pending_retry = None
+        for digest_key, status_val in list(history.items()):
+            if status_val == "retrying" and (pending_retry is None or pending_retry["digest"] != digest_key):
+                record_status(state_path, history, digest_key, "uncertain")
         if managed:
             if disconnected(0):
                 return
@@ -574,12 +1244,33 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
             previous = handoff(target)
         except (OSError, UnicodeError):
             previous = None
+        if pending_retry is None and not desktop and sessions.is_dir():
+            pending_retry = recover_legacy_rate_limit_retry(
+                state_path, retry_path, history, sessions, project, target, since)
+        if any(status in ("starting", "uncertain") for status in history.values()):
+            print("存在结果待核对的交接，请在 Codex 检查历史会话。", flush=True)
         cache = {}
         reported = None
         print('已开始监听 Pirten 交接。' if managed else '等待本项目下一次 Pirten 交接，Ctrl+C 取消。', flush=True)
+        if pending_retry is not None:
+            if desktop:
+                clear_retry(retry_path)
+                record_status(state_path, history, pending_retry["digest"], "uncertain")
+                pending_retry = None
+                print("PIRTEN_RESULT 13", flush=True)
+                print("已切换为草稿模式，已取消 429 自动重试。", flush=True)
+            else:
+                wait_left = max(0, int(pending_retry["next_retry_at"] - time.time()))
+                print("PIRTEN_RESULT 14", flush=True)
+                print(f"恢复待重试的 Pirten 交接任务，将在 {wait_left} 秒后继续重试（第 {pending_retry['attempts']} 次）。",
+                      flush=True)
         while not disconnected(2):
+            now = time.time()
+            scan_since = max(since - 3600, now - 3600)
+            if pending_retry is not None:
+                scan_since = min(scan_since, max(pending_retry["guard_since"], now - MAX_RETRY_WINDOW - 3600))
             # Reconstruct recent sessions on reload, but never start work from old errors.
-            recent = changed_sessions(sessions, project, cache, max(since - 3600, time.time() - 3600))
+            recent = changed_sessions(sessions, project, cache, scan_since)
             relevant = [s for s in recent if s.complete and s.model and s.observed]
             if relevant:
                 latest = max(relevant, key=lambda s: s.observed)
@@ -591,6 +1282,31 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                 current = handoff(target)
             except (OSError, UnicodeError):
                 current = None
+            if pending_retry is not None:
+                action, first, second, third = check_pending_retry(
+                    pending_retry, now, recent, sessions, project, target, current, history, desktop)
+                if action == "cancel":
+                    clear_retry(retry_path)
+                    record_status(state_path, history, pending_retry["digest"], second)
+                    pending_retry = None
+                    print("PIRTEN_RESULT", first, flush=True)
+                    print(third, flush=True)
+                    if not managed:
+                        raise SystemExit(third)
+                    continue
+                if action == "wait":
+                    continue
+                if disconnected(0):
+                    continue
+                retry_candidate = (pending_retry["provider"], pending_retry["model"], pending_retry["effort"])
+                retry_stamp = pending_retry["handoff_mtime"] if pending_retry["handoff_mtime"] is not None else pending_retry["guard_since"]
+                pending_retry = resume_once(
+                    state_path, history, (retry_stamp, pending_retry["digest"]), project, binary, retry_candidate,
+                    managed, desktop, show, disconnected, recovery=first, session=second,
+                    sessions=sessions, retry_path=retry_path, retry=pending_retry, kind=pending_retry["kind"])
+                if not managed and pending_retry is None:
+                    return
+                continue
             fresh = current and current[0] >= since and (not previous or previous[1] != current[1])
             candidates = [s for s in recent if fresh and s.candidate(current[0])]
             limits = [s for s in recent if s.complete and s.limited and s.finished >= since
@@ -611,12 +1327,14 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                 if not unchanged(candidates[0]) or handoff(target) != current or disconnected(0):
                     continue
                 previous = current
-                resume_once(state_path, history, current, project, binary, candidates[0].candidate(current[0]),
-                            managed, desktop, show, disconnected)
+                pending_retry = resume_once(
+                    state_path, history, current, project, binary, candidates[0].candidate(current[0]),
+                    managed, desktop, show, disconnected, session=candidates[0],
+                    sessions=sessions, retry_path=retry_path, kind="handoff")
             else:
                 session = limits[0]
                 # Wait for late tool results, an abort, or a manual follow-up before claiming the turn.
-                if time.time() - session.finished < 5:
+                if now - session.finished < 5:
                     continue
                 digest = recovery_id(session)
                 status, prompt = session.recovery(current, history)
@@ -639,9 +1357,11 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                     continue
                 print('PIRTEN_RESULT 9', flush=True)
                 candidate = (session.provider, session.model, session.effort)
-                resume_once(state_path, history, (session.finished, digest), project, binary, candidate,
-                            managed, desktop, show, disconnected, prompt, session)
-            if not managed:
+                pending_retry = resume_once(
+                    state_path, history, (session.finished, digest), project, binary, candidate,
+                    managed, desktop, show, disconnected, prompt, session,
+                    sessions=sessions, retry_path=retry_path, kind="limit")
+            if not managed and pending_retry is None:
                 return
 
 
