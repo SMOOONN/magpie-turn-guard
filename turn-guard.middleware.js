@@ -406,6 +406,12 @@ function buildResponsesDigest(foldedItems, meta, opts) {
       continue
     }
 
+    if (t === "function_call_output" && it.call_id == null && typeof it.name === "string" && it.name.trim() !== "") {
+      const txt = extractPartsText(it.output, 1200)
+      if (txt) userSteers.push(`[${it.name}] ${txt}`)
+      continue
+    }
+
     if ((t === "message" || t === undefined) && it.role === "assistant") {
       const txt = extractPartsText(it.content, 700)
       if (txt) assistantCheckpoints.push(txt)
@@ -586,7 +592,8 @@ function safeTurnCuts(input, turns) {
     const item = input[index]
     const hosted = item && ((item.execution === "server" &&
       (item.type === "tool_search_call" || item.type === "tool_search_output")) ||
-      (item.type === "mcp_call" && item.call_id == null))
+      (item.type === "mcp_call" && item.call_id == null) ||
+      (item.type === "function_call_output" && item.call_id == null && typeof item.name === "string" && item.name.trim() !== ""))
     if (!hosted && isResponsesCallItem(item)) {
       const id = item.call_id
       if (typeof id !== "string" || !id.trim() || seen.has(id)) return []

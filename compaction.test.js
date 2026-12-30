@@ -336,3 +336,31 @@ test('bounded digest retains early goal, latest correction, evidence and closing
   assert.ok(digest.length <= 2000)
   for (const term of ['original', 'correction', 'done', '</turn-guard-checkpoint>']) assert.ok(digest.includes(term), term)
 })
+
+test('named call_id-less function_call_output items do not block Responses folding and keep digest context', () => {
+  const synthetic = (name, text) => ({ type: 'function_call_output', id: `fco_${name}`, name, output: text })
+  const input = [
+    synthetic('create_thread', '<codex_delegation>initial task</codex_delegation>'),
+    ...history(4),
+    synthetic('send_message_to_thread', 'mid-session delegation steer'),
+    ...history(4),
+    synthetic('goal_objective', 'goal update alpha'),
+    ...history(4),
+    synthetic('browser_tabs', 'tab snapshot'),
+    ...history(14),
+  ]
+  const folded = onProvider({ prompt_cache_key: 'sub-thread', input }, foldContext)
+  assert.ok(folded && folded.input.length < input.length)
+  assert.equal(folded.input[0].name, 'create_thread')
+  const digestItem = folded.input.find(item => Array.isArray(item.content) && item.content[0]?.text?.includes('<turn-guard-checkpoint'))
+  assert.ok(digestItem)
+  const digest = digestItem.content[0].text
+  assert.match(digest, /\[send_message_to_thread\] mid-session delegation steer/)
+  assert.match(digest, /\[goal_objective\] goal update alpha/)
+
+  // Unnamed function_call_output without call_id remains rejected as unsafe.
+  assert.equal(
+    onProvider({ input: [{ type: 'function_call_output', output: 'orphan' }, ...history(25)] }, foldContext),
+    undefined,
+  )
+})
