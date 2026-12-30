@@ -82,6 +82,7 @@ class Session:
         self.calls = self.tokens = self.level = 0
         self.pending = {}
         self.requests = []
+        self.inherited = self.from_handoff = False
         self.unsafe = self.mixed = self.limited = self.confirmed = False
         self.active = False
         self.complete = False
@@ -127,6 +128,7 @@ class Session:
             self.model = self.effort = None
             self.limited = self.confirmed = False
             self.failed = self.stopped = False
+            self.limit_event = False
             self.unsafe = self.unsafe or bool(self.pending)
             self.request_count = len(self.requests)
             return
@@ -167,12 +169,16 @@ class Session:
                 self.active = False
                 self.limited = False
             elif kind == 'error':
-                self.failed = self.failed or not limit_error(data.get('error'))
+                if limit_error(data.get('error')) or limit_error(data):
+                    self.limit_event = True
+                else:
+                    self.failed = True
             elif kind == 'task_complete' and self.turn == data.get('turn_id'):
                 self.active = False
                 self.finished = timestamp(record)
                 message = data.get('last_agent_message') or ''
-                self.limited = bool(self.model and limit_error(data.get('error')))
+                self.limited = bool(self.model and (limit_error(data.get('error')) or
+                                    (self.limit_event and not data.get('error') and not message)))
                 self.confirmed = bool(self.model and not data.get('error') and not self.failed and
                                       all(word in message for word in ('HANDOFF.md', '新开', '交接点', '继续执行')))
 
@@ -186,8 +192,30 @@ class Session:
         if parts and all(p.startswith(('# AGENTS.md instructions', '<environment_context>', '<current_time_reminder>')) for p in parts):
             return
         text = ' '.join(parts).strip()
+        if self.provider and not self.requests and len(parts) == len(content) == 1:
+            if text == PROMPT:
+                self.from_handoff = True
+                return
+            match = re.match(r'原会话因 Pirten 累计调用到限而中断。本地记录 (\d{1,6}) 次', text)
+            if match and len(text) <= 6000:
+                try:
+                    tasks = json.loads(text.partition('\n')[2])
+                except (ValueError, RecursionError):
+                    tasks = None
+                if (isinstance(tasks, list) and 0 < len(tasks) <= 32 and all(isinstance(t, str) for t in tasks)
+                        and text == recovery_prompt(int(match[1]), tasks)):
+                    self.inherited = True
+                    for task in tasks:
+                        self.add_request(task)
+                    return
+        if len(parts) != len(content):
+            self.unsafe = True
+            return
+        self.add_request(text)
+
+    def add_request(self, text):
         # Never trim away a qualification, include tool text or relay a mixed-media request.
-        if (not text or len(parts) != len(content) or len(text) > 400 or PRIVATE.search(text)
+        if (not text or len(text) > 400 or PRIVATE.search(text)
                 or text.startswith(('<', '#', '原会话因 Pirten', '请先阅读项目根目录的 HANDOFF.md'))):
             self.unsafe = True
             return
@@ -202,16 +230,25 @@ class Session:
         if self.complete and self.confirmed and not self.pending and self.started <= modified <= self.finished:
             return self.provider, self.model, self.effort
 
-    def recovery(self):
+    def recovery(self, current=None, history=None):
         if self.pending:
             return 10, None
-        if (not self.limited or self.failed or self.stopped or self.unsafe or self.mixed or not self.complete or not self.model or not self.requests
-                or len(self.requests) == self.request_count or sum(map(len, self.requests)) > 900):
+        if (not self.limited or self.failed or self.stopped or self.unsafe or self.mixed or not self.complete
+                or not self.model or ((self.inherited or self.from_handoff) and not self.calls)):
             return 11, None
-        return 9, (f'原会话因 Pirten 累计调用到限而中断。本地记录 {self.calls} 次用量事件，未发现待返回工具。以下是同项目用户任务记录，按顺序核对目标与授权，'
+        if self.from_handoff and not self.requests and current and current[0] <= self.started:
+            if history and history.get(current[1]) in ('completed', 'uncertain', 'starting'):
+                return 9, PROMPT
+        if (not self.requests or len(self.requests) == self.request_count or sum(map(len, self.requests)) > 900):
+            return 11, None
+        return 9, recovery_prompt(self.calls, self.requests)
+
+
+def recovery_prompt(calls, requests):
+    return (f'原会话因 Pirten 累计调用到限而中断。本地记录 {calls} 次用量事件，未发现待返回工具。以下是同项目用户任务记录，按顺序核对目标与授权，'
                    '以最后的纠偏为准。旧 HANDOFF.md 可能过期。先检查当前 Git 状态、已有结果和正在运行的操作。'
                    '仅继续可核实、已授权且未完成的步骤，禁止重放已执行的工具、提交、发布或付款；'
-                   '目标、进度或授权不清楚时先请用户确认。\n' + json.dumps(self.requests, ensure_ascii=False))
+                   '目标、进度或授权不清楚时先请用户确认。\n' + json.dumps(requests, ensure_ascii=False))
 
 
 def completed_session(path, project, modified):
@@ -310,6 +347,10 @@ def show_thread(thread_id):
         print("桌面打开失败，CLI 仍在运行，请勿重复发送。", flush=True)
 
 
+class SessionLimit(Exception):
+    """CLI reached its session cap. The watcher will validate the corresponding rollout."""
+
+
 class LaunchFailed(OSError):
     """Popen failed before the CLI could accept a task."""
 
@@ -334,6 +375,7 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
             with process.stdin:
                 process.stdin.write(recovery + "\n")
         completed = False
+        limited = False
         thread_id = None
         for line in process.stdout:
             try:
@@ -350,9 +392,14 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                 item = event.get("item", {})
                 if not managed and item.get("type") == "agent_message":
                     print(item.get("text", ""), flush=True)
+            if event.get("type") in ("turn.failed", "error"):
+                limited = limited or limit_error(event.get("error")) or limit_error(event)
             if event.get("type") == "turn.completed":
                 completed = True
-        if process.wait() or not completed:
+        code = process.wait()
+        if limited and not completed:
+            raise SessionLimit()
+        if code or not completed:
             raise SystemExit("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。")
 
 
@@ -444,6 +491,10 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
                 open_desktop(project, candidate[1])
             else:
                 launch(binary, project, *candidate, managed=managed, show=show, recovery=recovery)
+        except SessionLimit:
+            record_status(path, history, digest, "completed")
+            print("续接会话到限，正在自动核对下一次交接。", flush=True)
+            return
         except LaunchFailed:
             record_status(path, history, digest, "failed")
             if attempt:
@@ -568,7 +619,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                 if time.time() - session.finished < 5:
                     continue
                 digest = recovery_id(session)
-                status, prompt = session.recovery()
+                status, prompt = session.recovery(current, history)
                 if any(s is not session and (s.started >= session.started or s.finished >= session.started
                        or (s.active and s.observed >= session.started)) for s in recent):
                     status, prompt = 12, None
@@ -581,6 +632,8 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                     print('PIRTEN_RESULT', status, flush=True)
                     if not managed:
                         raise SystemExit('达到调用上限，请核对原任务与项目后手动续接。')
+                    continue
+                if prompt == PROMPT and handoff(target) != current:
                     continue
                 if disconnected(0) or not unchanged(session):
                     continue

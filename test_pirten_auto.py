@@ -280,6 +280,25 @@ class LimitRecoveryTests(unittest.TestCase):
             runner['watch'](self.project, self.root, 'mock')
         launch.assert_called_once()
 
+    def test_consecutive_limits_preserve_original_task_without_nesting(self):
+        original = self.read().recovery()[1]
+        self.records[0]['payload']['source'] = 'exec'
+        self.records[3]['payload']['content'] = original
+        child = self.read()
+        self.assertEqual(child.recovery(), (9, original))
+        child.calls = 0
+        self.assertEqual(child.recovery(), (11, None))
+        self.records[3]['payload']['content'] += ' tampered'
+        self.assertIsNone(self.read().recovery()[1])
+
+    def test_trusted_handoff_can_continue_after_limit(self):
+        self.records[3]['payload']['content'] = runner['PROMPT']
+        child = self.read()
+        current = (child.started - 1, 'abc')
+        self.assertEqual(child.recovery(current, {'abc': 'completed'}), (9, runner['PROMPT']))
+        self.assertIsNone(child.recovery(current, {})[1])
+        self.assertIsNone(child.recovery((child.started + 1, 'abc'), {'abc': 'completed'})[1])
+
     def test_newer_session_blocks_auto_start(self):
         self.save()
         self.records = self.records[:4]
